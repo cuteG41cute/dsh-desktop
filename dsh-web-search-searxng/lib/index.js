@@ -64,7 +64,7 @@ export default {
         baseURL: cfg.baseURL, username: cfg.username, password: cfg.password,
         candidates: cfg.candidates, keep: cfg.keep, rerank: cfg.rerank,
         provider: cfg.provider, model: cfg.model,
-        fetchEnabled: cfg.fetchEnabled, fetchMaxChars: cfg.fetchMaxChars, fallback: cfg.fallback,
+        fetchEnabled: cfg.fetchEnabled, fetchMaxChars: cfg.fetchMaxChars, fallback: cfg.fallback, timeoutMs: cfg.timeoutMs,
       }
     }
 
@@ -277,6 +277,7 @@ export default {
             if (typeof a.fetchEnabled === 'boolean') cfg.fetchEnabled = a.fetchEnabled
             if (Number.isFinite(Number(a.fetchMaxChars))) cfg.fetchMaxChars = Number(a.fetchMaxChars)
             if (typeof a.fallback === 'boolean') cfg.fallback = a.fallback
+            if (Number.isFinite(Number(a.timeoutMs))) cfg.timeoutMs = Number(a.timeoutMs)
             persist()
             res.writeHead(200, { 'content-type': 'application/json' })
             res.end(JSON.stringify({ ok: true, config: view() }))

@@ -85,6 +85,7 @@ window.__ModuleLoader__.load({
           react.createElement('input', { key: 'cb', type: 'checkbox', checked: cfg.rerank === true, onChange: (e) => setCfg({ ...cfg, rerank: e.target.checked }) }),
           react.createElement('span', { key: 't' }, '启用 AI 筛选'),
         ]),
+        row('搜索超时（秒）', input(Math.round((cfg.timeoutMs || 20000) / 1000), (v) => setCfg({ ...cfg, timeoutMs: Math.max(1, Number(v) || 1) * 1000 }), 'number')),
         react.createElement('label', { key: 'fb', style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, fontSize: 12 } }, [
           react.createElement('input', { key: 'cb', type: 'checkbox', checked: cfg.fallback !== false, onChange: (e) => setCfg({ ...cfg, fallback: e.target.checked }) }),
           react.createElement('span', { key: 't' }, 'SearXNG 不通时自动回退 DeepSeek'),
