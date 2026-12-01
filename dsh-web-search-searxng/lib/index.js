@@ -3,13 +3,11 @@
 // Registers into the web capability seam as provider id `searxng`:
 //   ctx.web.registerSearchProvider({ id, available, search })
 //
-// Config:
-//   baseURL    SearXNG base, e.g. https://searxng.example.com:28829
-//   username   optional Basic auth user (fallback: $SEARXNG_USERNAME)
-//   password   optional Basic auth password (fallback: $SEARXNG_PASSWORD)
-//   categories / language  optional SearXNG query params
-//   timeoutMs  default 20000
-//   id         default "searxng"
+// Optional two-stage flow:
+//   1. fetch `candidates` results from SearXNG (default 30)
+//   2. ask the harness model (ctx.llm) to pick/order the most relevant ones
+//   3. return up to `keep` sources (default 10); on any model failure fall back
+//      to SearXNG's own order, so search never breaks because of reranking.
 
 const DEFAULT_ID = 'searxng'
 const DEFAULT_TIMEOUT = 20000
@@ -25,7 +23,16 @@ export default {
     const timeoutMs = Number(config.timeoutMs || DEFAULT_TIMEOUT)
     const providerId = config.id || DEFAULT_ID
 
-    async function search(request, signal) {
+    const rerank = {
+      enabled: config.rerank?.enabled === true,
+      candidates: Number(config.rerank?.candidates || 30),
+      keep: Number(config.rerank?.keep || 10),
+      provider: String(config.rerank?.provider || 'deepseek-official'),
+      model: String(config.rerank?.model || 'deepseek-v4-flash'),
+      timeoutMs: Number(config.rerank?.timeoutMs || 10000),
+    }
+
+    async function fetchSearxng(request, signal) {
       if (!base) throw new Error('searxng: baseURL is not configured')
 
       const params = new URLSearchParams()
@@ -46,7 +53,6 @@ export default {
         const res = await fetch(base + '/search?' + params.toString(), { headers, signal: ac.signal })
         const text = await res.text()
         if (!res.ok) {
-          // 401 通常是没有配置 Basic 认证，403 通常是 SearXNG 的 limiter/JSON 格式未开启
           throw new Error(`searxng HTTP ${res.status}: ${text.slice(0, 160)}`)
         }
         let data
@@ -71,6 +77,77 @@ export default {
       } finally {
         clearTimeout(timer)
         if (signal) signal.removeEventListener('abort', onAbort)
+      }
+    }
+
+    function buildPrompt(query, sources) {
+      const lines = sources.map((s, i) => {
+        const snippet = (s.snippet || '').replace(/\s+/g, ' ').slice(0, 220)
+        return `[${i}] ${s.title}\n    ${s.url}\n    ${snippet}`
+      })
+      return [
+        '你是搜索结果重排器。下面是用户查询和候选网页列表。',
+        '请从中挑选与查询最相关、最可信的网页，按相关度从高到低排列。',
+        `最多返回 ${rerank.keep} 个，只返回 JSON 数组，例如 [3,0,7]，不要任何解释。`,
+        '',
+        `查询：${query}`,
+        '',
+        ...lines,
+      ].join('\n')
+    }
+
+    async function askModel(prompt) {
+      const llm = typeof ctx.get === 'function' ? ctx.get('llm') : undefined
+      if (!llm || typeof llm.stream !== 'function') throw new Error('llm service unavailable')
+      const ac = new AbortController()
+      const timer = setTimeout(() => { try { ac.abort(new Error('rerank timeout')) } catch { } }, rerank.timeoutMs)
+      try {
+        let text = ''
+        const stream = llm.stream({
+          provider: rerank.provider,
+          model: rerank.model,
+          messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+        }, ac.signal)
+        for await (const chunk of stream) {
+          if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+          else if (chunk?.type === 'text' && typeof chunk.text === 'string') text += chunk.text
+        }
+        return text
+      } finally { clearTimeout(timer) }
+    }
+
+    function parseOrder(text, count) {
+      const m = String(text || '').match(/\[[\s\S]*?\]/)
+      if (!m) return null
+      try {
+        const arr = JSON.parse(m[0])
+        if (!Array.isArray(arr)) return null
+        const seen = new Set()
+        const out = []
+        for (const v of arr) {
+          const i = Number(v)
+          if (Number.isInteger(i) && i >= 0 && i < count && !seen.has(i)) { seen.add(i); out.push(i) }
+        }
+        return out.length ? out : null
+      } catch { return null }
+    }
+
+    async function search(request, signal) {
+      const result = await fetchSearxng(request, signal)
+      if (!rerank.enabled || result.sources.length <= rerank.keep) return result
+
+      const candidates = result.sources.slice(0, Math.max(rerank.keep, rerank.candidates))
+      try {
+        const text = await askModel(buildPrompt(String(request?.query ?? ''), candidates))
+        const order = parseOrder(text, candidates.length)
+        if (!order) return { ...result, sources: candidates.slice(0, rerank.keep) }
+        const picked = order.slice(0, rerank.keep).map((i) => candidates[i])
+        try { console.log(`[dsh-web-search-searxng] rerank ${candidates.length} -> ${picked.length}`) } catch { }
+        return { ...result, sources: picked }
+      } catch {
+        // 重排失败（无 key/超时/模型不认）就退回 SearXNG 原始顺序，保证搜索可用
+        try { console.log('[dsh-web-search-searxng] rerank failed, fallback to searxng order') } catch { }
+        return { ...result, sources: candidates.slice(0, rerank.keep) }
       }
     }
 
