@@ -24,29 +24,46 @@ window.__ModuleLoader__.load({
       style: { display: 'block', marginBottom: 10 },
     }, label(text), node)
 
+    const boxStyle = {
+      width: '100%', boxSizing: 'border-box', padding: '6px 8px', fontSize: 12,
+      borderRadius: 6, border: '1px solid var(--dsw-alias-divider, rgba(128,128,128,0.35))',
+      background: 'var(--dsw-alias-bg-primary, transparent)', color: 'inherit',
+    }
+
     const input = (value, onChange, type) => react.createElement('input', {
       type: type || 'text',
       value: value === undefined || value === null ? '' : String(value),
       onChange: (e) => onChange(e.target.value),
-      style: {
-        width: '100%', boxSizing: 'border-box', padding: '6px 8px', fontSize: 12,
-        borderRadius: 6, border: '1px solid var(--dsw-alias-divider, rgba(128,128,128,0.35))',
-        background: 'var(--dsw-alias-bg-primary, transparent)', color: 'inherit',
-      },
+      style: boxStyle,
     })
 
-    function Card() {
+    const select = (value, options, onChange) => react.createElement('select', {
+      value: value || '',
+      onChange: (e) => onChange(e.target.value),
+      style: boxStyle,
+    }, options.map((o) => react.createElement('option', { key: o.id, value: o.id }, o.name || o.id)))
+
+    function Card(props) {
       const [cfg, setCfg] = react.useState(null)
+      const [catalog, setCatalog] = react.useState([])
       const [busy, setBusy] = react.useState(false)
       const [msg, setMsg] = react.useState('')
 
       react.useEffect(() => {
+        if (props && props.view === 'summary') return
         rpc('get').then((r) => { if (r.ok) setCfg(r.config); else setMsg(r.error || '读取失败') })
+        rpc('catalog').then((r) => { if (r.ok) setCatalog(r.providers || []) })
       }, [])
 
+      if (props && props.view === 'summary') {
+        return react.createElement('div', null, '配置 SearXNG 地址、账号、候选数量和 AI 筛选模型。')
+      }
       if (!cfg) return react.createElement('div', { style: { padding: 16, fontSize: 12 } }, '加载中…')
 
       const set = (k) => (v) => setCfg({ ...cfg, [k]: v })
+      const providerOptions = catalog.map((p) => ({ id: p.id, name: p.id }))
+      const active = catalog.find((p) => p.id === cfg.provider)
+      const modelOptions = active ? active.models : []
 
       const save = () => {
         setBusy(true); setMsg('')
@@ -57,7 +74,6 @@ window.__ModuleLoader__.load({
       }
 
       return react.createElement('div', { style: { padding: 16, maxWidth: 620 } }, [
-        react.createElement('div', { key: 'h', style: { fontSize: 14, fontWeight: 600, marginBottom: 12 } }, 'SearXNG 搜索'),
         row('API URL', input(cfg.baseURL, set('baseURL'))),
         row('用户名', input(cfg.username, set('username'))),
         row('密码 / 密钥', input(cfg.password, set('password'), 'password')),
@@ -70,8 +86,14 @@ window.__ModuleLoader__.load({
           react.createElement('span', { key: 't' }, '启用 AI 筛选'),
         ]),
         react.createElement('div', { key: 'g2', style: { display: 'flex', gap: 12 } }, [
-          react.createElement('div', { key: 'p', style: { flex: 1 } }, row('筛选模型 provider', input(cfg.provider, set('provider')))),
-          react.createElement('div', { key: 'm', style: { flex: 1 } }, row('筛选模型', input(cfg.model, set('model')))),
+          react.createElement('div', { key: 'p', style: { flex: 1 } }, row('筛选模型 provider',
+            providerOptions.length
+              ? select(cfg.provider, providerOptions, (v) => setCfg({ ...cfg, provider: v }))
+              : input(cfg.provider, set('provider')))),
+          react.createElement('div', { key: 'm', style: { flex: 1 } }, row('筛选模型',
+            modelOptions.length
+              ? select(cfg.model, modelOptions, (v) => setCfg({ ...cfg, model: v }))
+              : input(cfg.model, set('model')))),
         ]),
         react.createElement('div', { key: 'f', style: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 4 } }, [
           react.createElement('button', {
@@ -91,7 +113,7 @@ window.__ModuleLoader__.load({
         id: 'web-search-searxng',
         order: 30,
         label: () => 'SearXNG 搜索',
-      }, () => Card()))
+      }, (props) => Card(props)))
     }
 
     return { apply, inject }

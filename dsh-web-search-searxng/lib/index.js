@@ -171,6 +171,24 @@ export default {
             res.end(JSON.stringify({ ok: true, config: view() }))
             return
           }
+          if (payload.method === 'catalog') {
+            const llm = typeof ctx.get === 'function' ? ctx.get('llm') : undefined
+            const providers = []
+            try {
+              for (const p of (llm?.listProviders?.() || [])) {
+                const id = p.id || p.provider || p.name
+                if (!id) continue
+                let models = []
+                try {
+                  models = (await llm.listModels(id)) || []
+                } catch { }
+                providers.push({ id, models: models.map((m) => ({ id: m.id, name: m.name || m.id })) })
+              }
+            } catch { }
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ ok: true, providers }))
+            return
+          }
           if (payload.method === 'save') {
             const a = payload.args || {}
             for (const k of ['baseURL', 'username', 'password', 'provider', 'model']) {
