@@ -40,6 +40,9 @@ export default {
       fetchId: config.fetchId || 'searxng-fetch',
       fetchEnabled: config.fetchEnabled !== false,
       fetchMaxChars: Number(config.fetchMaxChars || 4000),
+      fallback: config.fallback !== false,
+      fallbackSearch: String(config.fallbackSearch || 'deepseek-search-api'),
+      fallbackFetch: String(config.fallbackFetch || 'deepseek-fetch-api'),
     }
 
     let cfg = { ...defaults }
@@ -61,7 +64,7 @@ export default {
         baseURL: cfg.baseURL, username: cfg.username, password: cfg.password,
         candidates: cfg.candidates, keep: cfg.keep, rerank: cfg.rerank,
         provider: cfg.provider, model: cfg.model,
-        fetchEnabled: cfg.fetchEnabled, fetchMaxChars: cfg.fetchMaxChars,
+        fetchEnabled: cfg.fetchEnabled, fetchMaxChars: cfg.fetchMaxChars, fallback: cfg.fallback,
       }
     }
 
@@ -142,7 +145,7 @@ export default {
       } catch { return null }
     }
 
-    async function search(request, signal) {
+    async function searchViaSearxng(request, signal) {
       const result = await fetchSearxng(request, signal)
       if (!cfg.rerank || result.sources.length <= cfg.keep) return result
       const candidates = result.sources.slice(0, Math.max(cfg.keep, cfg.candidates))
@@ -191,9 +194,44 @@ export default {
       }
     }
 
+    function providerMap(name) {
+      const svc = ctx.web
+      return name === 'search' ? svc.searchProviders : svc.fetchProviders
+    }
+
+    async function search(request, signal) {
+      try {
+        return await searchViaSearxng(request, signal)
+      } catch (err) {
+        if (!cfg.fallback) throw err
+        const map = providerMap('search')
+        const fb = map && typeof map.get === 'function' ? map.get(cfg.fallbackSearch) : undefined
+        if (!fb || (typeof fb.available === 'function' && !fb.available())) throw err
+        try {
+          console.log(`[dsh-web-search-searxng] searxng failed (${String(err?.message || err)}), fallback to ${cfg.fallbackSearch}`)
+        } catch { }
+        return fb.search(request, signal)
+      }
+    }
+
+    async function fetchWithFallback(request, signal) {
+      try {
+        return await fetchViaSearxng(request, signal)
+      } catch (err) {
+        if (!cfg.fallback) throw err
+        const map = providerMap('fetch')
+        const fb = map && typeof map.get === 'function' ? map.get(cfg.fallbackFetch) : undefined
+        if (!fb || (typeof fb.available === 'function' && !fb.available())) throw err
+        try {
+          console.log(`[dsh-web-search-searxng] searxng fetch failed (${String(err?.message || err)}), fallback to ${cfg.fallbackFetch}`)
+        } catch { }
+        return fb.fetch(request, signal)
+      }
+    }
+
     ctx.web.registerSearchProvider({ id: cfg.id, available: () => String(cfg.baseURL || '').trim().length > 0, search })
     if (cfg.fetchEnabled) {
-      ctx.web.registerFetchProvider({ id: cfg.fetchId, available: () => String(cfg.baseURL || '').trim().length > 0, fetch: fetchViaSearxng })
+      ctx.web.registerFetchProvider({ id: cfg.fetchId, available: () => String(cfg.baseURL || '').trim().length > 0, fetch: fetchWithFallback })
     }
 
     ctx.effect(() => ctx.webServer.register({
@@ -238,6 +276,7 @@ export default {
             if (typeof a.rerank === 'boolean') cfg.rerank = a.rerank
             if (typeof a.fetchEnabled === 'boolean') cfg.fetchEnabled = a.fetchEnabled
             if (Number.isFinite(Number(a.fetchMaxChars))) cfg.fetchMaxChars = Number(a.fetchMaxChars)
+            if (typeof a.fallback === 'boolean') cfg.fallback = a.fallback
             persist()
             res.writeHead(200, { 'content-type': 'application/json' })
             res.end(JSON.stringify({ ok: true, config: view() }))
