@@ -44,7 +44,7 @@ export default {
 
     let cfg = { ...defaults }
     try {
-      const disk = JSON.parse(readFileSync(configPath(), 'utf8'))
+      const disk = JSON.parse(readFileSync(configPath(), 'utf8').replace(/^\uFEFF/, ''))
       cfg = { ...cfg, ...disk }
     } catch { }
 
