@@ -1,0 +1,99 @@
+// dsh-web-search-searxng — client half: a settings page on the Plugins screen.
+// Talks to the host through its own small JSON API on the webServer route.
+
+window.__ModuleLoader__.load({
+  id: 'dsh-web-search-searxng',
+  factory: (require) => {
+    const react = require('react')
+    const inject = ['slots']
+    const ROUTE = '/dsh-web-search-searxng/api'
+
+    function rpc(method, args) {
+      return fetch(ROUTE, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ method, args: args || {} }),
+      }).then((r) => r.json()).catch((e) => ({ ok: false, error: String(e && e.message || e) }))
+    }
+
+    const label = (text) => react.createElement('div', {
+      style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary, #8a8a8a)', marginBottom: 4 },
+    }, text)
+
+    const row = (text, node) => react.createElement('label', {
+      style: { display: 'block', marginBottom: 10 },
+    }, label(text), node)
+
+    const input = (value, onChange, type) => react.createElement('input', {
+      type: type || 'text',
+      value: value === undefined || value === null ? '' : String(value),
+      onChange: (e) => onChange(e.target.value),
+      style: {
+        width: '100%', boxSizing: 'border-box', padding: '6px 8px', fontSize: 12,
+        borderRadius: 6, border: '1px solid var(--dsw-alias-divider, rgba(128,128,128,0.35))',
+        background: 'var(--dsw-alias-bg-primary, transparent)', color: 'inherit',
+      },
+    })
+
+    function Card() {
+      const [cfg, setCfg] = react.useState(null)
+      const [busy, setBusy] = react.useState(false)
+      const [msg, setMsg] = react.useState('')
+
+      react.useEffect(() => {
+        rpc('get').then((r) => { if (r.ok) setCfg(r.config); else setMsg(r.error || '读取失败') })
+      }, [])
+
+      if (!cfg) return react.createElement('div', { style: { padding: 16, fontSize: 12 } }, '加载中…')
+
+      const set = (k) => (v) => setCfg({ ...cfg, [k]: v })
+
+      const save = () => {
+        setBusy(true); setMsg('')
+        rpc('save', cfg).then((r) => {
+          setBusy(false)
+          if (r.ok) { setCfg(r.config); setMsg('已保存') } else { setMsg(r.error || '保存失败') }
+        })
+      }
+
+      return react.createElement('div', { style: { padding: 16, maxWidth: 620 } }, [
+        react.createElement('div', { key: 'h', style: { fontSize: 14, fontWeight: 600, marginBottom: 12 } }, 'SearXNG 搜索'),
+        row('API URL', input(cfg.baseURL, set('baseURL'))),
+        row('用户名', input(cfg.username, set('username'))),
+        row('密码 / 密钥', input(cfg.password, set('password'), 'password')),
+        react.createElement('div', { key: 'g1', style: { display: 'flex', gap: 12 } }, [
+          react.createElement('div', { key: 'c', style: { flex: 1 } }, row('网页拉取数', input(cfg.candidates, (v) => set('candidates')(Number(v) || 0), 'number'))),
+          react.createElement('div', { key: 'k', style: { flex: 1 } }, row('网页筛选数', input(cfg.keep, (v) => set('keep')(Number(v) || 0), 'number'))),
+        ]),
+        react.createElement('label', { key: 'r', style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, fontSize: 12 } }, [
+          react.createElement('input', { key: 'cb', type: 'checkbox', checked: cfg.rerank === true, onChange: (e) => setCfg({ ...cfg, rerank: e.target.checked }) }),
+          react.createElement('span', { key: 't' }, '启用 AI 筛选'),
+        ]),
+        react.createElement('div', { key: 'g2', style: { display: 'flex', gap: 12 } }, [
+          react.createElement('div', { key: 'p', style: { flex: 1 } }, row('筛选模型 provider', input(cfg.provider, set('provider')))),
+          react.createElement('div', { key: 'm', style: { flex: 1 } }, row('筛选模型', input(cfg.model, set('model')))),
+        ]),
+        react.createElement('div', { key: 'f', style: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 4 } }, [
+          react.createElement('button', {
+            key: 'b', onClick: save, disabled: busy,
+            style: { padding: '6px 14px', fontSize: 12, borderRadius: 6, border: '1px solid transparent', cursor: busy ? 'default' : 'pointer' },
+          }, busy ? '保存中…' : '保存'),
+          react.createElement('span', { key: 'm', style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary, #8a8a8a)' } }, msg),
+        ]),
+      ])
+    }
+
+    function apply(ctx) {
+      const slots = ctx.get('slots')
+      if (!slots) return
+      slots.inject('plugins.item', () => slots.register({
+        name: 'plugins.item',
+        id: 'web-search-searxng',
+        order: 30,
+        label: () => 'SearXNG 搜索',
+      }, () => Card()))
+    }
+
+    return { apply, inject }
+  },
+})

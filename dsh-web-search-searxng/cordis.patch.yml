@@ -1,0 +1,20 @@
+# dsh-web-search-searxng bundle layer
+#
+# Registers the SearXNG search provider. Operational settings (URL, account,
+# candidate count, rerank model and count) are edited on the plugin's page and
+# stored in $DSH_HOME/web-search-searxng.json; the values below are only the
+# initial defaults used before that file exists.
+
+- insert:
+    - id: web-search-searxng
+      name: dsh-web-search-searxng
+      inject: [ web, webServer ]
+      config:
+        baseURL: ''
+        rerank:
+          enabled: true
+          candidates: 30
+          keep: 10
+          provider: deepseek-official
+          model: deepseek-v4-flash
+          timeoutMs: 10000
