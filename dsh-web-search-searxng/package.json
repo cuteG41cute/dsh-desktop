@@ -1,0 +1,11 @@
+{
+  "name": "dsh-web-search-searxng",
+  "version": "1.0.0",
+  "description": "SearXNG search provider for DeepSeek Harness (ctx.web.registerSearchProvider)",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  }
+}
