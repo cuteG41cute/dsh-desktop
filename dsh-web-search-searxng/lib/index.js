@@ -37,6 +37,9 @@ export default {
       timeoutMs: Number(config.timeoutMs || 20000),
       rerankTimeoutMs: Number(config.rerank?.timeoutMs || 10000),
       id: config.id || DEFAULT_ID,
+      fetchId: config.fetchId || 'searxng-fetch',
+      fetchEnabled: config.fetchEnabled !== false,
+      fetchMaxChars: Number(config.fetchMaxChars || 4000),
     }
 
     let cfg = { ...defaults }
@@ -58,6 +61,7 @@ export default {
         baseURL: cfg.baseURL, username: cfg.username, password: cfg.password,
         candidates: cfg.candidates, keep: cfg.keep, rerank: cfg.rerank,
         provider: cfg.provider, model: cfg.model,
+        fetchEnabled: cfg.fetchEnabled, fetchMaxChars: cfg.fetchMaxChars,
       }
     }
 
@@ -155,7 +159,42 @@ export default {
       }
     }
 
+    async function fetchViaSearxng(request, signal) {
+      const base = String(cfg.baseURL || '').trim().replace(/\/+$/, '')
+      if (!base) throw new Error('searxng: baseURL is not configured')
+      const target = String(request?.url || '')
+      if (!target) throw new Error('searxng fetch: url is required')
+      const ac = new AbortController()
+      const onAbort = () => { try { ac.abort(signal.reason) } catch { } }
+      if (signal) signal.addEventListener('abort', onAbort, { once: true })
+      const timer = setTimeout(() => { try { ac.abort(new Error('searxng fetch timeout')) } catch { } }, cfg.timeoutMs)
+      try {
+        const headers = { accept: 'application/json' }
+        if (cfg.username) headers.authorization = 'Basic ' + Buffer.from(cfg.username + ':' + cfg.password).toString('base64')
+        const url = base + '/fetch?url=' + encodeURIComponent(target) + '&max_chars=' + encodeURIComponent(String(cfg.fetchMaxChars || 4000))
+        const res = await fetch(url, { headers, signal: ac.signal })
+        const text = await res.text()
+        if (!res.ok) throw new Error(`searxng fetch HTTP ${res.status}: ${text.slice(0, 160)}`)
+        let data
+        try { data = JSON.parse(text) } catch { throw new Error('searxng fetch did not return JSON') }
+        const ct = String(data.content_type || '')
+        const kind = ct.includes('html') ? 'html' : 'text'
+        return {
+          url: String(data.final_url || data.url || target),
+          statusCode: Number(data.status || 200),
+          body: { kind, content: String(data.text || '') },
+          truncated: data.truncated === true,
+        }
+      } finally {
+        clearTimeout(timer)
+        if (signal) signal.removeEventListener('abort', onAbort)
+      }
+    }
+
     ctx.web.registerSearchProvider({ id: cfg.id, available: () => String(cfg.baseURL || '').trim().length > 0, search })
+    if (cfg.fetchEnabled) {
+      ctx.web.registerFetchProvider({ id: cfg.fetchId, available: () => String(cfg.baseURL || '').trim().length > 0, fetch: fetchViaSearxng })
+    }
 
     ctx.effect(() => ctx.webServer.register({
       kind: 'exact',
@@ -197,6 +236,8 @@ export default {
             if (Number.isFinite(Number(a.candidates))) cfg.candidates = Number(a.candidates)
             if (Number.isFinite(Number(a.keep))) cfg.keep = Number(a.keep)
             if (typeof a.rerank === 'boolean') cfg.rerank = a.rerank
+            if (typeof a.fetchEnabled === 'boolean') cfg.fetchEnabled = a.fetchEnabled
+            if (Number.isFinite(Number(a.fetchMaxChars))) cfg.fetchMaxChars = Number(a.fetchMaxChars)
             persist()
             res.writeHead(200, { 'content-type': 'application/json' })
             res.end(JSON.stringify({ ok: true, config: view() }))

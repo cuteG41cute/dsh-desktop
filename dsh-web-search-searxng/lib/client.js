@@ -85,6 +85,13 @@ window.__ModuleLoader__.load({
           react.createElement('input', { key: 'cb', type: 'checkbox', checked: cfg.rerank === true, onChange: (e) => setCfg({ ...cfg, rerank: e.target.checked }) }),
           react.createElement('span', { key: 't' }, '启用 AI 筛选'),
         ]),
+        react.createElement('div', { key: 'g3', style: { display: 'flex', gap: 12, alignItems: 'flex-end', marginBottom: 10 } }, [
+          react.createElement('label', { key: 'f', style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 } }, [
+            react.createElement('input', { key: 'cb', type: 'checkbox', checked: cfg.fetchEnabled !== false, onChange: (e) => setCfg({ ...cfg, fetchEnabled: e.target.checked }) }),
+            react.createElement('span', { key: 't' }, '用 SearXNG 抓取网页（web_fetch）'),
+          ]),
+          react.createElement('div', { key: 'm', style: { width: 190 } }, row('抓取字符上限', input(cfg.fetchMaxChars, (v) => set('fetchMaxChars')(Number(v) || 0), 'number'))),
+        ]),
         react.createElement('div', { key: 'g2', style: { display: 'flex', gap: 12 } }, [
           react.createElement('div', { key: 'p', style: { flex: 1 } }, row('筛选模型 provider',
             providerOptions.length
