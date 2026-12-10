@@ -62,6 +62,13 @@ public partial class DshWebWindow : Window
         FramelessWindow.SetCornerPreference(this, FramelessWindow.Round);
         // 四边缩放自己做（WindowChrome 的 ResizeBorderThickness 在这套窗口上不生效）
         FramelessWindow.EnableResize(this, 8, () => WindowState == WindowState.Maximized);
+
+        // 文件夹拖入的“原生接管”：页面发现拖的是文件夹时会让宿主临时关掉 WebView2 的
+        // AllowExternalDrop，OLE 于是把拖放交给本窗口 —— 我们才拿得到真实绝对路径。
+        AllowDrop = true;
+        DragOver += OnWebWindowDragOver;
+        DragLeave += OnWebWindowDragLeave;
+        Drop += OnWebWindowDrop;
     }
 
     public static bool OpenOrFocus(DshInstance inst, out string message)

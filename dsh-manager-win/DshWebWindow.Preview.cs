@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -195,6 +195,15 @@ namespace DshManager
                 return;
             }
             if (json.Contains("\"dsh-drag-out\"")) { StartFileDrag(json); return; }
+            if (json.Contains("\"dsh-folder-drag\""))
+            {
+                // 页面发现这次拖动里有“文件夹” → 请宿主接管拖放（AllowExternalDrop=false），
+                // 这样 OLE 会把 drop 交给本窗口，我们才拿得到真实绝对路径。
+                bool on = json.Contains("\"on\":1");
+                Diag("folder drag " + (on ? "begin -> host takes over" : "end -> webview handles drops again"));
+                SetExternalDrop(on);
+                return;
+            }
             if (json.Contains("\"dsh-save-file\"") || json.Contains("\"dsh-save-image\"")
                 || json.Contains("\"dsh-copy-image\"") || json.Contains("\"dsh-reveal\""))
             {
@@ -411,6 +420,128 @@ namespace DshManager
         {
             if (string.IsNullOrEmpty(b64)) return null;
             try { return Encoding.UTF8.GetString(Convert.FromBase64String(b64)); } catch { return null; }
+        }
+
+        // ---------------------------------------------------------------- 文件夹拖入（原生接管）
+
+        /// <summary>当前是否由宿主接管外部拖放（AllowExternalDrop=false）。</summary>
+        private bool _extDropOff;
+        private System.Windows.Threading.DispatcherTimer _extDropTimer;
+        private CoreWebView2Controller _extDropController;
+        private bool _extDropProbed;
+
+        /// <summary>
+        /// 取 WebView2 的 CoreWebView2Controller。经典 WPF WebView2（HwndHost）不公开它，
+        /// 但实现了 IWebView2Private.get_webview2Base → WebView2Base.CoreWebView2Controller，
+        /// 这条路（实测可用）让我们能碰 AllowExternalDrop。
+        /// </summary>
+        private CoreWebView2Controller FindWebViewController()
+        {
+            if (_extDropController != null) return _extDropController;
+            if (_extDropProbed) return null;
+            _extDropProbed = true;
+            try
+            {
+                foreach (var iface in Web.GetType().GetInterfaces())
+                {
+                    if (iface.Name != "IWebView2Private") continue;
+                    var getBase = iface.GetMethod("get_webview2Base");
+                    var basis = getBase?.Invoke(Web, null);
+                    if (basis == null) continue;
+                    for (var t = basis.GetType(); t != null && t != typeof(object); t = t.BaseType)
+                    {
+                        var p = t.GetProperty("CoreWebView2Controller",
+                            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic |
+                            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly);
+                        if (p == null) continue;
+                        _extDropController = p.GetValue(basis) as CoreWebView2Controller;
+                        if (_extDropController != null) { Diag("webview controller resolved via " + t.Name); return _extDropController; }
+                    }
+                }
+            }
+            catch (Exception ex) { Diag("webview controller probe failed: " + ex.Message); }
+            Diag("webview controller not reachable");
+            return null;
+        }
+
+        /// <summary>
+        /// WebView2 的 AllowExternalDrop 开关：true 时 Chromium 自己吃拖放（页面收到 drop，
+        /// 但拿不到绝对路径）；false 时 OLE 会把拖放交给本窗口（WPF 的 DragOver/Drop 事件），
+        /// 我们就能从 DataFormats.FileDrop 拿到真实路径，再写回页面。
+        /// 只在「这次拖动里有文件夹」时临时关掉，不影响图片/普通文件的附件上传。
+        /// </summary>
+        private void SetExternalDrop(bool off)
+        {
+            try
+            {
+                var controller = FindWebViewController();
+                if (controller == null) return;
+                if (controller.AllowExternalDrop == off) controller.AllowExternalDrop = !off;
+                _extDropOff = off;
+                if (off)
+                {
+                    // 兜底：用户把文件夹拖出窗口外松手 / 拖放事件没到，8 秒后自动恢复
+                    if (_extDropTimer == null)
+                    {
+                        _extDropTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(8) };
+                        _extDropTimer.Tick += (_, _) =>
+                        {
+                            _extDropTimer.Stop();
+                            if (_extDropOff) { Diag("external drop safety restore"); SetExternalDrop(false); }
+                        };
+                    }
+                    _extDropTimer.Stop();
+                    _extDropTimer.Start();
+                }
+                else _extDropTimer?.Stop();
+            }
+            catch (Exception ex) { Diag("external drop toggle failed: " + ex.Message); }
+        }
+
+        private void OnWebWindowDragOver(object sender, DragEventArgs e)
+        {
+            if (!_extDropOff) return;
+            e.Effects = DragDropEffects.Copy;
+            e.Handled = true;
+        }
+
+        private void OnWebWindowDragLeave(object sender, DragEventArgs e)
+        {
+            if (!_extDropOff) return;
+            var pos = e.GetPosition(this);
+            if (pos.X <= 0 || pos.Y <= 0 || pos.X >= ActualWidth || pos.Y >= ActualHeight)
+            {
+                Diag("folder drag left window");
+                SetExternalDrop(false);
+            }
+        }
+
+        private void OnWebWindowDrop(object sender, DragEventArgs e)
+        {
+            if (!_extDropOff) return;
+            e.Handled = true;
+            SetExternalDrop(false);   // 先恢复，别让下一次普通拖放被我们吃掉
+            try
+            {
+                if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+                var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
+                if (paths == null || paths.Length == 0) return;
+                var sb = new StringBuilder("[");
+                var count = 0;
+                foreach (var p in paths)
+                {
+                    if (string.IsNullOrEmpty(p)) continue;
+                    if (count > 0) sb.Append(',');
+                    count++;
+                    var isDir = Directory.Exists(p);
+                    sb.Append("{\"path\":").Append(System.Text.Json.JsonSerializer.Serialize(p))
+                      .Append(",\"dir\":").Append(isDir ? "true" : "false").Append('}');
+                }
+                sb.Append(']');
+                Diag("native folder drop: " + count + " path(s)");
+                _ = Web.CoreWebView2.ExecuteScriptAsync("window.__dshNativeDropPaths && window.__dshNativeDropPaths(" + sb + ")");
+            }
+            catch (Exception ex) { Diag("native drop failed: " + ex.Message); }
         }
 
         internal static string B64(string s) => Convert.ToBase64String(Encoding.UTF8.GetBytes(s ?? ""));
