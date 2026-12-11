@@ -210,7 +210,7 @@
     var dirPath = probe && probe.dirPath ? String(probe.dirPath) : '';
     if (probe && probe.hit && dirPath) {
       // 同一文件夹之前导入过：直接复用旧副本
-      insertIntoComposer('@"' + dirPath + '/');
+      insertIntoComposer(mentionText(dirPath));
       toast('这个文件夹之前已经复制过，直接复用旧副本（未重复复制）');
       return;
     }
@@ -261,7 +261,7 @@
       if (d.type === 'dsh-folder-import-done') {
         var p = String(d.rootPath || '');
         if (!p) { toast('宿主没有返回副本路径'); return; }
-        insertIntoComposer('@"' + p + '/');
+        insertIntoComposer(mentionText(p));
         toast('已复制 ' + (d.count || 0) + ' 个文件到 ' + p + (d.truncated ? '（超出上限，已截断）' : ''));
         return;
       }
@@ -272,6 +272,19 @@
   } catch (e) {}
 
   // 把文本写进 Lexical 输入框（focus + 合成点击 + execCommand）
+  // mention 文本：引号必须闭合（`@"C:\…\名字/"`），否则引用渲染会把后面手打的文字
+  // 当成路径的一部分（`@"[^"\n]+"` 匹配不到闭合引号时会退化成 `@\S+`，把整句吞进去）。
+  // 末尾再留一个空格，用户接着打字也不会粘进引用里。
+  function mentionText(p) {
+    var lead = '';
+    try {
+      var input = document.querySelector('[data-composer-input]');
+      var cur = input ? (input.textContent || '') : '';
+      if (cur && !/\s$/.test(cur)) lead = ' ';
+    } catch (e) {}
+    return lead + '@"' + p + '/" ';
+  }
+
   function insertIntoComposer(txt) {
     var input = document.querySelector('[data-composer-input]');
     if (!input) { copyFallback(txt); return; }
