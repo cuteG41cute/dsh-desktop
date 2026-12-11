@@ -195,6 +195,7 @@ namespace DshManager
                 return;
             }
             if (json.Contains("\"dsh-drag-out\"")) { StartFileDrag(json); return; }
+            if (json.Contains("\"dsh-folder-probe\"")) { HandleFolderProbe(json); return; }
             if (json.Contains("\"dsh-folder-import\"")) { HandleFolderImport(json); return; }
             if (json.Contains("\"dsh-folder-drag\""))
             {
@@ -549,6 +550,7 @@ namespace DshManager
 
         private readonly Dictionary<string, string> _folderImports = new();
         private readonly Dictionary<string, int> _folderImportCounts = new();
+        private readonly Dictionary<string, string> _folderSigs = new();
 
         private static string DroppedRoot()
         {
@@ -558,10 +560,78 @@ namespace DshManager
             return dir;
         }
 
+        private static string DroppedIndexPath() => Path.Combine(DroppedRoot(), "index.json");
+
+        private static Dictionary<string, string> LoadDropIndex()
+        {
+            try
+            {
+                var p = DroppedIndexPath();
+                if (!File.Exists(p)) return new Dictionary<string, string>(StringComparer.Ordinal);
+                var d = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(p));
+                return d == null ? new Dictionary<string, string>(StringComparer.Ordinal)
+                                 : new Dictionary<string, string>(d, StringComparer.Ordinal);
+            }
+            catch { return new Dictionary<string, string>(StringComparer.Ordinal); }
+        }
+
+        private static void SaveDropIndex(Dictionary<string, string> index)
+        {
+            try
+            {
+                // 只留最近 200 条，防止无限增长
+                if (index.Count > 200)
+                {
+                    foreach (var key in index.Keys.Take(index.Count - 200).ToArray()) index.Remove(key);
+                }
+                File.WriteAllText(DroppedIndexPath(), System.Text.Json.JsonSerializer.Serialize(index));
+            }
+            catch { }
+        }
+
         /// <summary>
-        /// 页面把拖入文件夹的内容（base64）分批送过来，这里写到
-        /// %LOCALAPPDATA%\dsh-manager\dropped\&lt;名字&gt;-&lt;时间&gt;\ 下；
-        /// 最后一批时把副本的绝对路径回给页面，页面再写进输入框。
+        /// 页面先问「这个文件夹复制过吗」：索引里有同一指纹且目录还在 → 复用旧副本；
+        /// 否则分配一个新目录（名字-时间）并告诉页面。
+        /// </summary>
+        private void HandleFolderProbe(string json)
+        {
+            string token = "";
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                token = root.TryGetProperty("token", out var t) ? (t.GetString() ?? "") : "";
+                var rootName = root.TryGetProperty("rootName", out var rn) ? (rn.GetString() ?? "folder") : "folder";
+                var sig = root.TryGetProperty("sig", out var sg) ? (sg.GetString() ?? "") : "";
+
+                var index = LoadDropIndex();
+                if (!string.IsNullOrEmpty(sig) && index.TryGetValue(sig, out var existing) && Directory.Exists(existing))
+                {
+                    Diag("folder probe hit: " + existing);
+                    ReplyJson(new { type = "dsh-folder-probe-result", token, hit = true, dirPath = existing });
+                    return;
+                }
+
+                var safe = new string(rootName.Where(c => !Path.GetInvalidFileNameChars().Contains(c)).ToArray()).Trim();
+                if (safe.Length == 0) safe = "folder";
+                var dir = Path.Combine(DroppedRoot(), safe + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+                Directory.CreateDirectory(dir);
+                _folderImports[token] = dir;
+                _folderImportCounts[token] = 0;
+                if (!string.IsNullOrEmpty(sig)) _folderSigs[token] = sig;
+                Diag("folder probe miss, target=" + dir);
+                ReplyJson(new { type = "dsh-folder-probe-result", token, hit = false, dirPath = dir });
+            }
+            catch (Exception ex)
+            {
+                Diag("folder probe failed: " + ex.Message);
+                ReplyJson(new { type = "dsh-folder-probe-result", token, hit = false, dirPath = "" });
+            }
+        }
+
+        /// <summary>
+        /// 页面把拖入文件夹的内容（base64）分批送过来，这里写到 probe 分配的目录下；
+        /// 最后一批时把副本的绝对路径回给页面，并把指纹记进索引（下次直接复用）。
         /// </summary>
         private void HandleFolderImport(string json)
         {
@@ -571,15 +641,13 @@ namespace DshManager
                 using var doc = System.Text.Json.JsonDocument.Parse(json);
                 var root = doc.RootElement;
                 if (root.TryGetProperty("token", out var t)) token = t.GetString() ?? "";
-                var rootName = root.TryGetProperty("rootName", out var rn) ? (rn.GetString() ?? "folder") : "folder";
                 var last = root.TryGetProperty("last", out var l) && l.GetBoolean();
                 var truncated = root.TryGetProperty("truncated", out var tr) && tr.GetBoolean();
 
                 if (!_folderImports.TryGetValue(token, out var target))
                 {
-                    var safe = new string(rootName.Where(c => !Path.GetInvalidFileNameChars().Contains(c)).ToArray()).Trim();
-                    if (safe.Length == 0) safe = "folder";
-                    target = Path.Combine(DroppedRoot(), safe + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+                    // probe 丢了/过期了：退回到自己分配一个目录
+                    target = Path.Combine(DroppedRoot(), "folder-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"));
                     Directory.CreateDirectory(target);
                     _folderImports[token] = target;
                     _folderImportCounts[token] = 0;
@@ -605,8 +673,16 @@ namespace DshManager
                 if (last)
                 {
                     var count = _folderImportCounts.GetValueOrDefault(token);
+                    var sig = _folderSigs.GetValueOrDefault(token);
                     _folderImports.Remove(token);
                     _folderImportCounts.Remove(token);
+                    _folderSigs.Remove(token);
+                    if (!string.IsNullOrEmpty(sig))
+                    {
+                        var index = LoadDropIndex();
+                        index[sig] = target;
+                        SaveDropIndex(index);
+                    }
                     Diag("folder import done: " + count + " file(s) -> " + target);
                     ReplyJson(new
                     {
@@ -620,7 +696,7 @@ namespace DshManager
             }
             catch (Exception ex)
             {
-                if (!string.IsNullOrEmpty(token)) { _folderImports.Remove(token); _folderImportCounts.Remove(token); }
+                if (!string.IsNullOrEmpty(token)) { _folderImports.Remove(token); _folderImportCounts.Remove(token); _folderSigs.Remove(token); }
                 Diag("folder import failed: " + ex.Message);
                 ReplyJson(new { type = "dsh-folder-import-failed", token, error = ex.Message });
             }
