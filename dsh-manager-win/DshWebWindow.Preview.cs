@@ -195,6 +195,7 @@ namespace DshManager
                 return;
             }
             if (json.Contains("\"dsh-drag-out\"")) { StartFileDrag(json); return; }
+            if (json.Contains("\"dsh-folder-import\"")) { HandleFolderImport(json); return; }
             if (json.Contains("\"dsh-folder-drag\""))
             {
                 // 页面发现这次拖动里有“文件夹” → 请宿主接管拖放（AllowExternalDrop=false），
@@ -542,6 +543,93 @@ namespace DshManager
                 _ = Web.CoreWebView2.ExecuteScriptAsync("window.__dshNativeDropPaths && window.__dshNativeDropPaths(" + sb + ")");
             }
             catch (Exception ex) { Diag("native drop failed: " + ex.Message); }
+        }
+
+        // ---------------------------------------------------------------- 文件夹导入（方案 A：复制到本地副本）
+
+        private readonly Dictionary<string, string> _folderImports = new();
+        private readonly Dictionary<string, int> _folderImportCounts = new();
+
+        private static string DroppedRoot()
+        {
+            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "dsh-manager", "dropped");
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+
+        /// <summary>
+        /// 页面把拖入文件夹的内容（base64）分批送过来，这里写到
+        /// %LOCALAPPDATA%\dsh-manager\dropped\&lt;名字&gt;-&lt;时间&gt;\ 下；
+        /// 最后一批时把副本的绝对路径回给页面，页面再写进输入框。
+        /// </summary>
+        private void HandleFolderImport(string json)
+        {
+            string token = "";
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                if (root.TryGetProperty("token", out var t)) token = t.GetString() ?? "";
+                var rootName = root.TryGetProperty("rootName", out var rn) ? (rn.GetString() ?? "folder") : "folder";
+                var last = root.TryGetProperty("last", out var l) && l.GetBoolean();
+                var truncated = root.TryGetProperty("truncated", out var tr) && tr.GetBoolean();
+
+                if (!_folderImports.TryGetValue(token, out var target))
+                {
+                    var safe = new string(rootName.Where(c => !Path.GetInvalidFileNameChars().Contains(c)).ToArray()).Trim();
+                    if (safe.Length == 0) safe = "folder";
+                    target = Path.Combine(DroppedRoot(), safe + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+                    Directory.CreateDirectory(target);
+                    _folderImports[token] = target;
+                    _folderImportCounts[token] = 0;
+                }
+
+                if (root.TryGetProperty("files", out var files) && files.ValueKind == System.Text.Json.JsonValueKind.Array)
+                {
+                    foreach (var f in files.EnumerateArray())
+                    {
+                        var rel = f.TryGetProperty("rel", out var re) ? re.GetString() : null;
+                        var b64 = f.TryGetProperty("b64", out var b) ? b.GetString() : null;
+                        if (string.IsNullOrEmpty(rel) || string.IsNullOrEmpty(b64)) continue;
+                        var parts = rel.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+                        if (parts.Length == 0 || parts.Any(p => p == ".." || p == ".")) continue;
+                        var full = Path.GetFullPath(Path.Combine(new[] { target }.Concat(parts).ToArray()));
+                        if (!full.StartsWith(target + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
+                        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+                        File.WriteAllBytes(full, Convert.FromBase64String(b64));
+                        _folderImportCounts[token] = _folderImportCounts.GetValueOrDefault(token) + 1;
+                    }
+                }
+
+                if (last)
+                {
+                    var count = _folderImportCounts.GetValueOrDefault(token);
+                    _folderImports.Remove(token);
+                    _folderImportCounts.Remove(token);
+                    Diag("folder import done: " + count + " file(s) -> " + target);
+                    ReplyJson(new
+                    {
+                        type = "dsh-folder-import-done",
+                        token,
+                        rootPath = target.Replace('/', '\\'),
+                        count,
+                        truncated,
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!string.IsNullOrEmpty(token)) { _folderImports.Remove(token); _folderImportCounts.Remove(token); }
+                Diag("folder import failed: " + ex.Message);
+                ReplyJson(new { type = "dsh-folder-import-failed", token, error = ex.Message });
+            }
+        }
+
+        private void ReplyJson(object payload)
+        {
+            try { Web.CoreWebView2?.PostWebMessageAsJson(System.Text.Json.JsonSerializer.Serialize(payload)); }
+            catch (Exception ex) { Diag("reply json failed: " + ex.Message); }
         }
 
         internal static string B64(string s) => Convert.ToBase64String(Encoding.UTF8.GetBytes(s ?? ""));
