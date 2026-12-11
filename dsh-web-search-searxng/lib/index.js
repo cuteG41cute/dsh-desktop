@@ -1,4 +1,4 @@
-// dsh-web-search-searxng — SearXNG search provider for DeepSeek Harness
+﻿// dsh-web-search-searxng — SearXNG search provider for DeepSeek Harness
 //
 // Registers into the web capability seam as provider id `searxng`
 // (ctx.web.registerSearchProvider) and exposes a small config API used by the
@@ -68,6 +68,21 @@ export default {
       }
     }
 
+    /** 去掉孤立代理项/控制字符：这些会让上游的工具输出校验（lossless JSON）失败 */
+    function cleanStr(s) {
+      s = String(s == null ? '' : s)
+      var out = ''
+      for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i)
+        if (c >= 0xD800 && c <= 0xDBFF) {
+          var n = i + 1 < s.length ? s.charCodeAt(i + 1) : 0
+          if (n >= 0xDC00 && n <= 0xDFFF) { out += s[i] + s[i + 1]; i++ } else out += '\uFFFD'
+        } else if (c >= 0xDC00 && c <= 0xDFFF) out += '\uFFFD'
+        else if (c < 0x20 && c !== 9 && c !== 10) out += ' '
+        else out += s[i]
+      }
+      return out
+    }
     async function fetchSearxng(request, signal) {
       const base = String(cfg.baseURL || '').trim().replace(/\/+$/, '')
       if (!base) throw new Error('searxng: baseURL is not configured')
@@ -91,11 +106,11 @@ export default {
         try { data = JSON.parse(text) } catch { throw new Error('searxng did not return JSON (enable json in search.formats)') }
         const items = Array.isArray(data.results) ? data.results : []
         const sources = items.map((r) => ({
-          title: String(r.title || r.url || ''),
-          url: String(r.url || ''),
-          snippet: String(r.content || ''),
+          title: cleanStr(r.title || r.url || ''),
+          url: cleanStr(r.url || ''),
+          snippet: cleanStr(r.content || ''),
         })).filter((s) => s.url.length > 0)
-        return { sources }
+        return { sources, truncated: false }
       } finally {
         clearTimeout(timer)
         if (signal) signal.removeEventListener('abort', onAbort)
