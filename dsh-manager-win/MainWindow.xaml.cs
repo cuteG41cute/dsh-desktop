@@ -704,6 +704,7 @@ public partial class MainWindow : Window
     {
         _instances = instances;
         _current = _instances.FirstOrDefault();
+        SyncPbInstanceToCurrent();
         BuildInstanceList();
         if (_current != null)
         {
@@ -2039,7 +2040,7 @@ public partial class MainWindow : Window
         Style(FeaturesNav, isTts);
 
         if (isSettings) { FillSettingsInfo(); RefreshSettingsAppearance(); }
-        if (isTts) { UpdateTtsCard(); RefreshBackupDashboard(); }
+        if (isTts) { UpdateTtsCard(); RefreshBackupDashboard(); SyncPbInstanceToCurrent(); }
     }
 
     /// <summary>设置页左侧的「管理器信息」列表（键值成对，样式照设计稿的 info-list）。</summary>
@@ -3117,6 +3118,23 @@ public partial class MainWindow : Window
             PbInstanceCombo.SelectedIndex = pick;
         }
         OnPbTab(PbTabProjects, null);
+    }
+
+    private void SyncPbInstanceToCurrent()
+    {
+        try
+        {
+            if (_current == null || PbInstanceCombo == null || PbInstanceCombo.Items.Count == 0) return;
+            for (var i = 0; i < PbInstanceCombo.Items.Count; i++)
+            {
+                if ((PbInstanceCombo.Items[i] as ComboBoxItem)?.Tag is Services.RegistryEntry e && e.Id == _current.Id)
+                {
+                    if (PbInstanceCombo.SelectedIndex != i) PbInstanceCombo.SelectedIndex = i;
+                    return;
+                }
+            }
+        }
+        catch { }
     }
 
     private void OnPbInstanceChanged(object sender, SelectionChangedEventArgs e)
