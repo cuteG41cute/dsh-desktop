@@ -182,6 +182,7 @@ namespace DshManager
             catch (Exception ex)
             {
                 SetLoading(false);
+                ApplyBtn.IsEnabled = Services.InstanceActions.IsManaged(_inst);
                 DshHint.Text = "获取失败：" + ex.Message;
                 NodeHint.Text = "";
             }
@@ -223,31 +224,6 @@ namespace DshManager
             // 只负责选版本；真正的升级和进度由主窗口在仪表盘里执行（不模态阻塞）
             DialogResult = true;
             Close();
-        }
-        /// <summary>把安装器输出一行行贴到进度面板，并按关键词粗粒度显示当前步骤。</summary>
-        private void AppendLog(string line)
-        {
-            if (string.IsNullOrWhiteSpace(line)) return;
-            void append()
-            {
-                try
-                {
-                    ProgressLog.AppendText(line + Environment.NewLine);
-                    ProgressLog.ScrollToEnd();
-                    var t = line.Trim();
-                    if (t.Contains("克隆") || t.Contains("clone")) ProgressStep.Text = "拉取源码（git clone / 镜像）…";
-                    else if (t.Contains("pnpm install") || t.Contains("依赖安装") || t.Contains("依赖目录"))
-                        ProgressStep.Text = "安装依赖（pnpm install）…";
-                    else if (t.Contains("pnpm run build") || t.Contains("build"))
-                        ProgressStep.Text = "构建（pnpm run build，最慢的一步）…";
-                    else if (t.Contains("npm install") || t.Contains("npm 包"))
-                        ProgressStep.Text = "安装 npm 包…";
-                    else if (t.Contains("Node") || t.Contains("node")) ProgressStep.Text = "准备 Node 运行时…";
-                }
-                catch { }
-            }
-            if (Dispatcher.CheckAccess()) append();
-            else Dispatcher.BeginInvoke(new Action(append));
         }
     }
 }

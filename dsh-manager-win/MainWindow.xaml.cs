@@ -1742,6 +1742,7 @@ public partial class MainWindow : Window
     /// </summary>
     private void CheckUpdateAsync()
     {
+        if (_upgradeRunning) { Toast("升级任务进行中，完成后再试"); return; }
         if (_current == null) { Toast("先选一个实例"); return; }
         try
         {
@@ -1811,6 +1812,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             UpgradeStep.Text = "✘ 失败：" + ex.Message;
+            Diag("upgrade failed: " + ex);
             AppendUpgradeLog("异常：" + ex.Message);
         }
         finally
@@ -1830,6 +1832,13 @@ public partial class MainWindow : Window
             {
                 UpgradeLog.AppendText(line + Environment.NewLine);
                 UpgradeLog.ScrollToEnd();
+                if (UpgradeLog.LineCount > 900)
+                {
+                    var lines = UpgradeLog.Text.Split('\n');
+                    var tail = lines.Skip(Math.Max(0, lines.Length - 800)).ToArray();
+                    UpgradeLog.Text = string.Join(Environment.NewLine, tail);
+                    UpgradeLog.ScrollToEnd();
+                }
                 var t = line.Trim();
                 if (t.Contains("克隆") || t.Contains("clone")) UpgradeStep.Text = "拉取源码（git clone / 镜像）…";
                 else if (t.Contains("pnpm install") || t.Contains("依赖安装") || t.Contains("依赖目录"))
@@ -1860,6 +1869,7 @@ public partial class MainWindow : Window
 
     private void OnUninstallInstance()
     {
+        if (_upgradeRunning) { Toast("升级进行中，暂不能操作实例"); return; }
         if (_current == null) return;
         var managed = InstanceActions.IsManaged(_current);
         var text = managed
@@ -1900,6 +1910,7 @@ public partial class MainWindow : Window
 
     private void OnRestartService(object sender, RoutedEventArgs e)
     {
+        if (_upgradeRunning) { Toast("升级进行中，暂不能操作实例"); return; }
         if (_current == null) { Toast("先选一个实例"); return; }
         try
         {
@@ -1920,6 +1931,7 @@ public partial class MainWindow : Window
     /// <summary>删除实例：停服务 → 删目录 → 移出登记表（只对管理器创建的实例）。</summary>
     private async void OnDeleteInstance(object sender, RoutedEventArgs e)
     {
+        if (_upgradeRunning) { Toast("升级进行中，暂不能操作实例"); return; }
         if (_current == null) { Toast("先选一个实例"); return; }
         var managed = InstanceActions.IsManaged(_current);
         if (!managed)
@@ -1948,6 +1960,7 @@ public partial class MainWindow : Window
 
     private void OnStopService(object sender, RoutedEventArgs e)
     {
+        if (_upgradeRunning) { Toast("升级进行中，暂不能操作实例"); return; }
         if (_current == null) { Toast("先选一个实例"); return; }
         try
         {
