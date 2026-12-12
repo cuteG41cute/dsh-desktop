@@ -1747,18 +1747,107 @@ public partial class MainWindow : Window
         {
             var inst = _current;
             var win = new UpdateWindow(inst) { Owner = this };
-            win.ShowDialog();
-            if (win.Applied)
-            {
-                ReloadInstances();
-                Toast("✔ 版本已应用；重启服务后生效");
-            }
+            if (win.ShowDialog() != true) { Toast("已取消"); return; }
+            StartInstanceUpgrade(inst, win.SelectedDsh, win.SelectedNode);
         }
         catch (Exception ex)
         {
             Diag("check-update failed: " + ex);
             Toast("检查更新失败：" + ex.Message);
         }
+    }
+
+    // ------------------------------------------------ 仪表盘里的升级进度（不阻塞管理器）
+
+    private bool _upgradeRunning;
+
+    /// <summary>
+    /// 真正的升级动作：在主窗口里异步跑，进度写进仪表盘的「升级进度」卡片，
+    /// 管理器其余部分照常可用（不再用模态窗口卡住整个界面）。
+    /// </summary>
+    private async void StartInstanceUpgrade(DshInstance inst, string dshVersion, string nodeVersion)
+    {
+        if (_upgradeRunning) { Toast("已有升级任务在进行中"); return; }
+        _upgradeRunning = true;
+        UpgradeCard.Visibility = Visibility.Visible;
+        UpgradeInstance.Text = inst.Label;
+        UpgradeStep.Text = "准备中…";
+        UpgradeLog.Text = "";
+        UpgradeCloseBtn.IsEnabled = false;
+        // 切回仪表盘，让用户看得到进度
+        try { ShowPage("overview"); } catch { }
+        try
+        {
+            var ok = true;
+            var failMsg = "";
+            if (!string.IsNullOrWhiteSpace(nodeVersion))
+            {
+                AppendUpgradeLog("切换便携 Node 到 " + nodeVersion + " …");
+                var (nok, nmsg) = await Services.VersionCatalog.InstallPortableNodeAsync(
+                    inst.Dir, nodeVersion, AppendUpgradeLog);
+                AppendUpgradeLog(nmsg);
+                if (!nok) { ok = false; failMsg = nmsg; }
+            }
+            if (ok && !string.IsNullOrWhiteSpace(dshVersion))
+            {
+                AppendUpgradeLog("切换 dsh 到 " + dshVersion + " …");
+                var (dok, dmsg) = await Services.InstanceActions.UpdateAsync(
+                    inst, AppendUpgradeLog, dshVersion);
+                AppendUpgradeLog(dmsg);
+                if (!dok) { ok = false; failMsg = dmsg; }
+            }
+            if (ok)
+            {
+                UpgradeStep.Text = "✔ 完成：重启服务后生效";
+                ReloadInstances();
+                Toast("✔ 版本已应用；重启服务后生效");
+            }
+            else
+            {
+                UpgradeStep.Text = "✘ 失败：" + failMsg;
+                Toast("✘ 升级失败：" + failMsg);
+            }
+        }
+        catch (Exception ex)
+        {
+            UpgradeStep.Text = "✘ 失败：" + ex.Message;
+            AppendUpgradeLog("异常：" + ex.Message);
+        }
+        finally
+        {
+            _upgradeRunning = false;
+            UpgradeCloseBtn.IsEnabled = true;
+        }
+    }
+
+    /// <summary>把安装器输出一行行贴到仪表盘的进度卡片，并按关键词粗粒度显示当前阶段。</summary>
+    private void AppendUpgradeLog(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return;
+        void add()
+        {
+            try
+            {
+                UpgradeLog.AppendText(line + Environment.NewLine);
+                UpgradeLog.ScrollToEnd();
+                var t = line.Trim();
+                if (t.Contains("克隆") || t.Contains("clone")) UpgradeStep.Text = "拉取源码（git clone / 镜像）…";
+                else if (t.Contains("pnpm install") || t.Contains("依赖安装") || t.Contains("依赖目录"))
+                    UpgradeStep.Text = "安装依赖（pnpm install）…";
+                else if (t.Contains("pnpm run build") || t.Contains("build"))
+                    UpgradeStep.Text = "构建（pnpm run build，最慢的一步）…";
+                else if (t.Contains("Node") || t.Contains("node")) UpgradeStep.Text = "准备 Node 运行时…";
+            }
+            catch { }
+        }
+        if (Dispatcher.CheckAccess()) add();
+        else Dispatcher.BeginInvoke(new Action(add));
+    }
+
+    private void OnCloseUpgradeCard(object sender, RoutedEventArgs e)
+    {
+        if (_upgradeRunning) return;
+        UpgradeCard.Visibility = Visibility.Collapsed;
     }
 
     private async System.Threading.Tasks.Task RepairAsync()

@@ -594,6 +594,45 @@
                                 </Border>
                             </UniformGrid>
 
+                            <!-- 升级进度：在仪表盘里实时显示，不阻塞管理器 -->
+                            <Border x:Name="UpgradeCard" Style="{StaticResource CardStyle}" Margin="0,20,0,0"
+                                    ClipToBounds="True" Visibility="Collapsed">
+                                <StackPanel>
+                                    <Border Height="45" BorderBrush="{DynamicResource InnerBorder}"
+                                            BorderThickness="0,0,0,1" Padding="18,0">
+                                        <Grid>
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Path Width="15" Height="15" Data="{StaticResource Icon.update}"
+                                                      Style="{StaticResource IconPath}" Stroke="{DynamicResource Accent}" />
+                                                <TextBlock x:Name="UpgradeTitle" Text="升级进度" FontSize="12"
+                                                           FontWeight="SemiBold" Margin="8,0,0,0"
+                                                           Foreground="{DynamicResource Text}" />
+                                                <Border Background="{DynamicResource AccentSoft}" CornerRadius="8"
+                                                        Padding="6,1" Margin="8,0,0,0">
+                                                    <TextBlock x:Name="UpgradeInstance" Text="" FontSize="8"
+                                                               Foreground="{DynamicResource Muted}" />
+                                                </Border>
+                                            </StackPanel>
+                                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right"
+                                                        VerticalAlignment="Center">
+                                                <TextBlock x:Name="UpgradeStep" Text="" FontSize="8.5"
+                                                           VerticalAlignment="Center"
+                                                           Foreground="{DynamicResource Muted}" />
+                                                <Button x:Name="UpgradeCloseBtn" Content="关闭" FontSize="8.5"
+                                                        Background="Transparent" BorderThickness="0" Cursor="Hand"
+                                                        Margin="10,0,0,0" Foreground="{DynamicResource Accent}"
+                                                        Click="OnCloseUpgradeCard" IsEnabled="False" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </Border>
+                                    <TextBox x:Name="UpgradeLog" Margin="18,8,18,10" Height="150" IsReadOnly="True"
+                                             AcceptsReturn="True" TextWrapping="NoWrap"
+                                             VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                                             Background="Transparent" BorderThickness="0" FontSize="9"
+                                             Foreground="{DynamicResource Subtle}" FontFamily="Consolas" />
+                                </StackPanel>
+                            </Border>
+
                             <!-- 最近日志 -->
                             <Border Style="{StaticResource CardStyle}" Margin="0,20,0,0" ClipToBounds="True">
                                 <StackPanel>

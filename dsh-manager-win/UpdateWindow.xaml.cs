@@ -208,14 +208,11 @@ namespace DshManager
 
         private void OnClose(object sender, RoutedEventArgs e)
         {
-            if (_applying) return;   // 升级中不允许中途关窗（避免看不到结果）
             Close();
         }
 
-        private async void OnApply(object sender, RoutedEventArgs e)
+        private void OnApply(object sender, RoutedEventArgs e)
         {
-            if (_finished) { Close(); return; }
-            if (_applying) return;
             if (DshBox.SelectedIndex > 0) SelectedDsh = DshBox.SelectedItem as string;
             if (NodeBox.SelectedIndex > 0) SelectedNode = NodeBox.SelectedItem as string;
             if (string.IsNullOrWhiteSpace(SelectedDsh) && string.IsNullOrWhiteSpace(SelectedNode))
@@ -223,73 +220,10 @@ namespace DshManager
                 Close();
                 return;
             }
-
-            _applying = true;
-            try
-            {
-                // 应用期间锁住选择区，把进度面板亮出来
-                ApplyBtn.IsEnabled = false;
-                ApplyBtn.Content = "升级中…";
-                RefreshBtn.IsEnabled = false;
-                DshBox.IsEnabled = false;
-                NodeBox.IsEnabled = false;
-                HintText.Visibility = Visibility.Collapsed;
-                ProgressPanel.Visibility = Visibility.Visible;
-                DshHint.Text = "";
-                NodeHint.Text = "";
-
-                var ok = true;
-                var failMsg = "";
-                if (!string.IsNullOrWhiteSpace(SelectedNode))
-                {
-                    ProgressStep.Text = "切换便携 Node 到 " + SelectedNode + " …";
-                    var (nok, nmsg) = await Services.VersionCatalog.InstallPortableNodeAsync(
-                        _inst.Dir, SelectedNode, AppendLog);
-                    AppendLog(nmsg);
-                    if (!nok) { ok = false; failMsg = nmsg; }
-                }
-                if (ok && !string.IsNullOrWhiteSpace(SelectedDsh))
-                {
-                    ProgressStep.Text = "切换 dsh 到 " + SelectedDsh + " …";
-                    var (dok, dmsg) = await Services.InstanceActions.UpdateAsync(
-                        _inst, AppendLog, SelectedDsh);
-                    AppendLog(dmsg);
-                    if (!dok) { ok = false; failMsg = dmsg; }
-                }
-
-                if (ok)
-                {
-                    _applied = true;
-                    ProgressStep.Text = "✔ 完成：重启服务后生效";
-                    AppendLog("完成：重启服务后生效");
-                }
-                else
-                {
-                    ProgressStep.Text = "✘ 失败：" + failMsg;
-                    AppendLog("失败：" + failMsg);
-                }
-            }
-            catch (Exception ex)
-            {
-                ProgressStep.Text = "✘ 失败：" + ex.Message;
-                AppendLog("异常：" + ex.Message);
-            }
-            finally
-            {
-                _finished = true;
-                _applying = false;
-                ApplyBtn.Content = "关闭";
-                ApplyBtn.IsEnabled = true;
-            }
+            // 只负责选版本；真正的升级和进度由主窗口在仪表盘里执行（不模态阻塞）
+            DialogResult = true;
+            Close();
         }
-
-        private bool _applying;
-        private bool _finished;
-
-        /// <summary>本次窗口里是否真的执行过版本变更（主窗口据此刷新实例列表）。</summary>
-        public bool Applied => _applied;
-        private bool _applied;
-
         /// <summary>把安装器输出一行行贴到进度面板，并按关键词粗粒度显示当前步骤。</summary>
         private void AppendLog(string line)
         {
