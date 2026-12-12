@@ -762,6 +762,44 @@
                         </StackPanel>
                     </Border>
 
+                    <!-- 备份任务 -->
+                    <StackPanel Margin="18,12,18,0">
+                        <TextBlock Text="备份任务" FontSize="9" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource Muted}" />
+                        <ScrollViewer MaxHeight="200" VerticalScrollBarVisibility="Auto" Margin="0,4,0,0">
+                            <ItemsControl x:Name="BdJobs">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid Height="40">
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="*" />
+                                                <RowDefinition Height="Auto" />
+                                            </Grid.RowDefinitions>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Title}" FontSize="10"
+                                                           Foreground="{DynamicResource Text}"
+                                                           TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="{Binding MetaText}" FontSize="8"
+                                                           Foreground="{DynamicResource Muted}" Margin="0,2,0,0"
+                                                           TextTrimming="CharacterEllipsis" />
+                                            </StackPanel>
+                                            <TextBlock Grid.Column="1" Text="{Binding StateText}" FontSize="8.5"
+                                                       VerticalAlignment="Center" HorizontalAlignment="Right"
+                                                       Margin="10,0,0,0" Foreground="{DynamicResource Subtle}" />
+                                            <ProgressBar Grid.Row="1" Grid.ColumnSpan="2" Height="4" Minimum="0"
+                                                         Maximum="100" Value="{Binding Percent}"
+                                                         Foreground="{DynamicResource Accent}" Background="Transparent" />
+                                        </Grid>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </StackPanel>
+
                     <!-- 实例备份率 -->
                     <StackPanel Margin="18,12,18,0">
                         <TextBlock Text="实例备份率" FontSize="9" FontWeight="SemiBold"

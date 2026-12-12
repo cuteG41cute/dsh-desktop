@@ -141,7 +141,9 @@ public static class BackupRunner
     public sealed record Result(int Ok, int Failed, List<string> Messages);
 
     public static Result Run(RegistryEntry instance, BackupPlan plan, IReadOnlyCollection<InstanceProject> projects,
-        Action<string> log = null)
+        Action<string> log = null,
+        Action<InstanceProject, int, int> onProject = null,
+        Action<InstanceProject, bool, string> onProjectDone = null)
     {
         var dir = string.IsNullOrWhiteSpace(plan.Directory)
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "dsh-backup")
@@ -150,8 +152,10 @@ public static class BackupRunner
         var records = ProjectCatalog.LoadBackups();
         int ok = 0, failed = 0;
         var messages = new List<string>();
+        int idx = 0, total = projects.Count;
         foreach (var p in projects)
         {
+            onProject?.Invoke(p, idx + 1, total);
             var targetDir = plan.RetentionCount > 1 ? Path.Combine(dir, SafeName(p.Title)) : dir;
             Directory.CreateDirectory(targetDir);
             var file = plan.RetentionCount > 1
@@ -161,6 +165,7 @@ public static class BackupRunner
                 new ProjectMigration.ProjectInfo(p.Id, p.Path, p.Title, p.Sessions),
                 file, plan.IncludeProjectFiles, log, ProjectCatalog.HomeFor(instance),
                 default, plan.IncludeAttachments);
+            onProjectDone?.Invoke(p, success, success ? "完成" : msg);
             if (success)
             {
                 ok++;
@@ -177,6 +182,7 @@ public static class BackupRunner
                 failed++;
                 messages.Add(p.Title + "：" + msg);
             }
+            idx++;
         }
         ProjectCatalog.SaveBackups(records);
         return new Result(ok, failed, messages);

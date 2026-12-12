@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Globalization;
 using System.Windows;
 
@@ -94,4 +94,13 @@ public sealed class BdProjectVm
     public string LocationText { get; init; } = "";
     public Visibility LocalVisibility { get; init; } = Visibility.Collapsed;
     public Visibility DavVisibility { get; init; } = Visibility.Collapsed;
+}
+
+/// <summary>备份仪表盘：任务列表一行。</summary>
+public sealed class BdJobVm
+{
+    public string Title { get; init; } = "";
+    public string StateText { get; init; } = "";
+    public string MetaText { get; init; } = "";
+    public double Percent { get; init; }
 }

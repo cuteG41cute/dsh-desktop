@@ -288,16 +288,26 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         LoadDavSettings();
-        // 备份/迁移/恢复的进行中状态一有变化就刷新仪表盘卡片
+        // 备份/迁移/恢复的进行中状态一有变化只置脏标记（可能来自后台线程），
+        // 由 _bdUiTimer 每 250ms 合并刷新一次，避免日志量大时 UI 线程被淹没。
         Services.BackupActivity.Changed += () =>
         {
+            try { lock (_bdDirtyGate) _bdDirty = true; } catch { }
+        };
+        _bdUiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _bdUiTimer.Tick += (_, _) =>
+        {
+            bool dirty;
+            lock (_bdDirtyGate) { dirty = _bdDirty; _bdDirty = false; }
+            if (!dirty) return;
             try
             {
-                if (Dispatcher.CheckAccess()) RefreshBackupActive();
-                else Dispatcher.BeginInvoke(new Action(RefreshBackupActive));
+                RefreshBackupActive();
+                RefreshBackupJobs();
             }
             catch { }
         };
+        _bdUiTimer.Start();
         if (BrandVersion != null) BrandVersion.Text = "v" + AppVersion;
         Watchdog.Start();
         StartTtsWatcher();
@@ -2241,6 +2251,11 @@ public partial class MainWindow : Window
     // ===== 备份与恢复 tab =====
     private DispatcherTimer _backupTimer;
     private bool _backupTimerStarted;
+    // 备份活动 UI 节流：后台日志可能一秒刷几百行，Changed 只置脏标记，
+    // 由 250ms 定时器统一刷新一次，避免 UI 线程被 BeginInvoke 淹没。
+    private DispatcherTimer _bdUiTimer;
+    private bool _bdDirty;                 // 由 _bdDirtyGate 保护
+    private readonly object _bdDirtyGate = new();
 
     private void OnPbBackupSubTab(object sender, RoutedEventArgs e)
     {
@@ -2359,15 +2374,20 @@ public partial class MainWindow : Window
         var projects = Services.ProjectCatalog.ListProjects(entry, false);
         if (projects.Count == 0) { Toast("没有可备份的项目"); return; }
         PbFooter.Text = "正在备份 " + projects.Count + " 个项目…";
+        Services.BackupActivity.Enqueue("本地备份", projects.Select(p => p.Title));
         Services.BackupActivity.Start("本地备份", entry.Label + " · " + projects.Count + " 个项目", projects.Count);
         System.Threading.Tasks.Task.Run(() =>
         {
             var result = Services.BackupRunner.Run(entry, plan, projects,
-                s => Dispatcher.BeginInvoke(new Action(() =>
+                s => Services.BackupActivity.Log(s),
+                (p, idx, total) =>
                 {
-                    PbFooter.Text = s;
-                    Services.BackupActivity.Log(s);
-                })));
+                    Services.BackupActivity.BeginJob(p.Title);
+                    // PbFooter 只在项目切换时更新一次，不跟日志行刷屏
+                    Dispatcher.BeginInvoke(new Action(() =>
+                        PbFooter.Text = "正在备份（第 " + idx + "/" + total + " 个）：" + p.Title));
+                },
+                (p, ok, msg) => Services.BackupActivity.CompleteJob(p.Title, ok, msg));
             Dispatcher.BeginInvoke(new Action(() =>
             {
                 Services.BackupActivity.Finish(result.Failed == 0,
@@ -2718,6 +2738,7 @@ public partial class MainWindow : Window
                 : "共 " + totalProjects + " 个项目 · 已备份 " + totalBacked
                   + " · 备份率 " + (int)Math.Round(totalBacked * 100.0 / totalProjects) + "%";
             RefreshBackupActive();
+            RefreshBackupJobs();
         }
         catch (Exception ex) { Diag("backup dashboard failed: " + ex.Message); }
     }
@@ -2738,6 +2759,33 @@ public partial class MainWindow : Window
             BdActiveBar.Value = Math.Max(0, Math.Min(s.Done, BdActiveBar.Maximum));
             BdActiveLog.Text = string.Join("\n",
                 s.LogTail.Skip(Math.Max(0, s.LogTail.Count - 6)));
+        }
+        catch { }
+    }
+
+    /// <summary>把备份任务列表刷到仪表盘「备份任务」区块（仅 UI 线程调用）。</summary>
+    private void RefreshBackupJobs()
+    {
+        try
+        {
+            var rows = Services.BackupActivity.Jobs().Select(j => new ViewModels.BdJobVm
+            {
+                Title = j.Title,
+                StateText = j.State switch
+                {
+                    Services.JobState.Running => "进行中",
+                    Services.JobState.Done => "✔ 完成",
+                    Services.JobState.Failed => "✘ 失败",
+                    _ => "排队中",
+                },
+                MetaText = j.Total > 0
+                    ? j.Done + "/" + j.Total + (string.IsNullOrWhiteSpace(j.Message) ? "" : " · " + j.Message)
+                    : j.Message,
+                Percent = j.State == Services.JobState.Done ? 100
+                    : j.Total > 0 ? Math.Clamp(j.Done * 100.0 / j.Total, 0, 100)
+                    : 0,
+            }).ToList();
+            BdJobs.ItemsSource = rows;
         }
         catch { }
     }
