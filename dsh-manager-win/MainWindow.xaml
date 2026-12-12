@@ -897,6 +897,29 @@
                     </Button>
 
                     <StackPanel x:Name="PbCardBody" Visibility="Collapsed">
+                        <Border CornerRadius="9" BorderThickness="1" BorderBrush="{DynamicResource InnerBorder}"
+                                Background="{DynamicResource CardSolid}" Padding="12,9" Margin="16,12,16,8">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="数据范围" FontSize="8" Foreground="{DynamicResource Subtle}"
+                                           VerticalAlignment="Center" />
+                                <ComboBox x:Name="PbInstanceCombo" Grid.Column="1" Width="230" Height="32" Margin="10,0,0,0"
+                                          FontSize="9" Style="{StaticResource TtsCombo}"
+                                          ItemContainerStyle="{StaticResource TtsComboItem}"
+                                          SelectionChanged="OnPbInstanceChanged" />
+                                <TextBlock x:Name="PbInstanceMeta" Grid.Column="2" Margin="14,0,0,0" FontSize="8.5"
+                                           VerticalAlignment="Center" Foreground="{DynamicResource Muted}"
+                                           TextTrimming="CharacterEllipsis" />
+                                <TextBlock x:Name="PbInstanceCounts" Grid.Column="3" FontSize="8.5"
+                                           VerticalAlignment="Center" Foreground="{DynamicResource Muted}" />
+                            </Grid>
+                        </Border>
+
                         <Border BorderThickness="0,1,0,0" BorderBrush="{DynamicResource InnerBorder}" Padding="8,0">
                             <StackPanel Orientation="Horizontal">
                                 <Button x:Name="PbTabProjects" Content="项目与迁移" Style="{StaticResource PbTabBtn}"
@@ -907,29 +930,6 @@
                                         Tag="logs" Click="OnPbTab" />
                             </StackPanel>
                         </Border>
-
-                            <Border CornerRadius="9" BorderThickness="1" BorderBrush="{DynamicResource InnerBorder}"
-                                    Background="{DynamicResource CardSolid}" Padding="12,9" Margin="16,12,16,0">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto" />
-                                        <ColumnDefinition Width="Auto" />
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock Text="数据范围" FontSize="8" Foreground="{DynamicResource Subtle}"
-                                               VerticalAlignment="Center" />
-                                    <ComboBox x:Name="PbInstanceCombo" Grid.Column="1" Width="230" Height="32" Margin="10,0,0,0"
-                                              FontSize="9" Style="{StaticResource TtsCombo}"
-                                              ItemContainerStyle="{StaticResource TtsComboItem}"
-                                              SelectionChanged="OnPbInstanceChanged" />
-                                    <TextBlock x:Name="PbInstanceMeta" Grid.Column="2" Margin="14,0,0,0" FontSize="8.5"
-                                               VerticalAlignment="Center" Foreground="{DynamicResource Muted}"
-                                               TextTrimming="CharacterEllipsis" />
-                                    <TextBlock x:Name="PbInstanceCounts" Grid.Column="3" FontSize="8.5"
-                                               VerticalAlignment="Center" Foreground="{DynamicResource Muted}" />
-                                </Grid>
-                            </Border>
 
                         <!-- 项目与迁移 -->
                         <StackPanel x:Name="PbPanelProjects" Margin="16,12,16,16">

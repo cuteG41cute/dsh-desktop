@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Linq;
@@ -3110,7 +3110,11 @@ public partial class MainWindow : Window
         {
             if (PbFilter.SelectedIndex < 0) PbFilter.SelectedIndex = 0;
             if (PbSort.SelectedIndex < 0) PbSort.SelectedIndex = 0;
-            PbInstanceCombo.SelectedIndex = 0;
+            var pick = 0;
+            if (_current != null)
+                for (var i = 0; i < PbInstanceCombo.Items.Count; i++)
+                    if ((PbInstanceCombo.Items[i] as ComboBoxItem)?.Tag is Services.RegistryEntry e && e.Id == _current.Id) { pick = i; break; }
+            PbInstanceCombo.SelectedIndex = pick;
         }
         OnPbTab(PbTabProjects, null);
     }
