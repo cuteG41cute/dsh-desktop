@@ -725,6 +725,123 @@
                 </Border>
             </Grid>
 
+            <!-- 备份仪表盘：进行中任务 + 实例备份率 + 项目备份明细 -->
+            <Border Style="{StaticResource CardStyle}" Margin="0,18,0,0" Padding="0">
+                <StackPanel>
+                    <Border Height="48" BorderBrush="{DynamicResource InnerBorder}" BorderThickness="0,0,0,1"
+                            Padding="18,0">
+                        <Grid>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Path Width="15" Height="15" Data="{StaticResource Icon.folder}"
+                                      Style="{StaticResource IconPath}" Stroke="{DynamicResource Accent}" />
+                                <TextBlock Text="备份仪表盘" FontSize="12" FontWeight="SemiBold" Margin="8,0,0,0"
+                                           Foreground="{DynamicResource Text}" />
+                                <TextBlock x:Name="BdSummary" Text="" FontSize="8.5" Margin="10,2,0,0"
+                                           Foreground="{DynamicResource Muted}" />
+                            </StackPanel>
+                            <Button x:Name="BdRefreshBtn" Content="刷新" FontSize="9" Background="Transparent"
+                                    BorderThickness="0" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                    Cursor="Hand" Foreground="{DynamicResource Accent}" Click="OnBdRefresh" />
+                        </Grid>
+                    </Border>
+
+                    <!-- 进行中 -->
+                    <Border x:Name="BdActivePanel" Margin="18,10,18,0" CornerRadius="8" Padding="10,8"
+                            Background="{DynamicResource App}" Visibility="Collapsed">
+                        <StackPanel>
+                            <Grid>
+                                <TextBlock x:Name="BdActiveTitle" Text="" FontSize="10" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource Text}" TextTrimming="CharacterEllipsis" />
+                                <TextBlock x:Name="BdActiveMeta" Text="" FontSize="8.5" HorizontalAlignment="Right"
+                                           Foreground="{DynamicResource Muted}" />
+                            </Grid>
+                            <ProgressBar x:Name="BdActiveBar" Height="4" Margin="0,6,0,0" Minimum="0" Maximum="1"
+                                         Value="0" Foreground="{DynamicResource Accent}" Background="Transparent" />
+                            <TextBlock x:Name="BdActiveLog" Text="" FontSize="8.5" Margin="0,6,0,0"
+                                       FontFamily="Consolas" Foreground="{DynamicResource Subtle}" TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- 实例备份率 -->
+                    <StackPanel Margin="18,12,18,0">
+                        <TextBlock Text="实例备份率" FontSize="9" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource Muted}" />
+                        <ItemsControl x:Name="BdInstances" Margin="0,4,0,0">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid Height="44">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="130" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding Label}" FontSize="10"
+                                                       Foreground="{DynamicResource Text}" />
+                                            <TextBlock Text="{Binding CountText}" FontSize="8"
+                                                       Foreground="{DynamicResource Muted}" Margin="0,2,0,0" />
+                                        </StackPanel>
+                                        <Grid Grid.Column="1" Margin="10,0,10,0" VerticalAlignment="Center">
+                                            <ProgressBar Height="6" Minimum="0" Maximum="100" Value="{Binding Percent}"
+                                                         Foreground="{DynamicResource Accent}" Background="Transparent" />
+                                        </Grid>
+                                        <StackPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right">
+                                            <TextBlock Text="{Binding RateText}" FontSize="10" FontWeight="SemiBold"
+                                                       HorizontalAlignment="Right" Foreground="{DynamicResource Text}" />
+                                            <TextBlock Text="{Binding DetailText}" FontSize="8"
+                                                       HorizontalAlignment="Right" Foreground="{DynamicResource Muted}" />
+                                        </StackPanel>
+                                    </Grid>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+
+                    <!-- 项目备份明细 -->
+                    <StackPanel Margin="18,12,18,14">
+                        <TextBlock Text="项目备份明细" FontSize="9" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource Muted}" />
+                        <ScrollViewer MaxHeight="280" VerticalScrollBarVisibility="Auto" Margin="0,4,0,0">
+                            <ItemsControl x:Name="BdProjects">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid Height="40">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="150" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Title}" FontSize="10"
+                                                           Foreground="{DynamicResource Text}"
+                                                           TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="{Binding Instance}" FontSize="8"
+                                                           Foreground="{DynamicResource Muted}" Margin="0,2,0,0" />
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="10,0">
+                                                <TextBlock Text="{Binding LocalText}" FontSize="8.5"
+                                                           Foreground="{DynamicResource Muted}" />
+                                                <TextBlock Text="{Binding DavText}" FontSize="8.5"
+                                                           Foreground="{DynamicResource Muted}" Margin="0,2,0,0" />
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right">
+                                                <TextBlock Text="{Binding LastText}" FontSize="8.5"
+                                                           HorizontalAlignment="Right"
+                                                           Foreground="{DynamicResource Subtle}" />
+                                                <TextBlock Text="{Binding LocationText}" FontSize="8"
+                                                           HorizontalAlignment="Right"
+                                                           Foreground="{DynamicResource Subtle}" TextTrimming="CharacterEllipsis"
+                                                           MaxWidth="260" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
             <!-- 项目备份 / 恢复 卡 -->
             <Border Style="{StaticResource CardStyle}" Margin="0,18,0,0" Padding="0">
                 <StackPanel>

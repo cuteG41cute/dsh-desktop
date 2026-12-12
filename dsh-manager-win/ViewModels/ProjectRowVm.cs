@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Globalization;
 using System.Windows;
 
@@ -71,4 +71,27 @@ public sealed class ProjectRowVm
         if (bytes >= 1024) return (bytes / 1024.0).ToString("0") + " KB";
         return bytes + " B";
     }
+}
+
+/// <summary>备份仪表盘：实例级一行。</summary>
+public sealed class BdInstanceVm
+{
+    public string Label { get; init; } = "";
+    public string CountText { get; init; } = "";
+    public string RateText { get; init; } = "";
+    public double Percent { get; init; }
+    public string DetailText { get; init; } = "";
+}
+
+/// <summary>备份仪表盘：项目级一行。</summary>
+public sealed class BdProjectVm
+{
+    public string Instance { get; init; } = "";
+    public string Title { get; init; } = "";
+    public string LocalText { get; init; } = "";
+    public string DavText { get; init; } = "";
+    public string LastText { get; init; } = "";
+    public string LocationText { get; init; } = "";
+    public Visibility LocalVisibility { get; init; } = Visibility.Collapsed;
+    public Visibility DavVisibility { get; init; } = Visibility.Collapsed;
 }

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Linq;
@@ -288,6 +288,16 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         LoadDavSettings();
+        // 备份/迁移/恢复的进行中状态一有变化就刷新仪表盘卡片
+        Services.BackupActivity.Changed += () =>
+        {
+            try
+            {
+                if (Dispatcher.CheckAccess()) RefreshBackupActive();
+                else Dispatcher.BeginInvoke(new Action(RefreshBackupActive));
+            }
+            catch { }
+        };
         if (BrandVersion != null) BrandVersion.Text = "v" + AppVersion;
         Watchdog.Start();
         StartTtsWatcher();
@@ -2029,7 +2039,7 @@ public partial class MainWindow : Window
         Style(FeaturesNav, isTts);
 
         if (isSettings) { FillSettingsInfo(); RefreshSettingsAppearance(); }
-        if (isTts) UpdateTtsCard();
+        if (isTts) { UpdateTtsCard(); RefreshBackupDashboard(); }
     }
 
     /// <summary>设置页左侧的「管理器信息」列表（键值成对，样式照设计稿的 info-list）。</summary>
@@ -2348,16 +2358,24 @@ public partial class MainWindow : Window
         var projects = Services.ProjectCatalog.ListProjects(entry, false);
         if (projects.Count == 0) { Toast("没有可备份的项目"); return; }
         PbFooter.Text = "正在备份 " + projects.Count + " 个项目…";
+        Services.BackupActivity.Start("本地备份", entry.Label + " · " + projects.Count + " 个项目", projects.Count);
         System.Threading.Tasks.Task.Run(() =>
         {
             var result = Services.BackupRunner.Run(entry, plan, projects,
-                s => Dispatcher.BeginInvoke(new Action(() => PbFooter.Text = s)));
+                s => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    PbFooter.Text = s;
+                    Services.BackupActivity.Log(s);
+                })));
             Dispatcher.BeginInvoke(new Action(() =>
             {
+                Services.BackupActivity.Finish(result.Failed == 0,
+                    "本地备份完成：" + result.Ok + " 个成功" + (result.Failed > 0 ? "，" + result.Failed + " 个失败" : ""));
                 Toast("备份完成：" + result.Ok + " 个成功" + (result.Failed > 0 ? "，" + result.Failed + " 个失败" : ""));
                 Services.TaskLog.Append("backup", "备份完成：" + result.Ok + " 个成功" + (result.Failed > 0 ? "，" + result.Failed + " 个失败" : ""));
                 LoadBackupHistory(entry);
                 LoadPbProjects();
+                RefreshBackupDashboard();
             }));
         });
     }
@@ -2486,6 +2504,7 @@ public partial class MainWindow : Window
         var home = Services.ProjectCatalog.HomeFor(entry);
         var devicesDir = DavBase + "/dsh-backup/" + Environment.MachineName.ToLowerInvariant();
         PbDavProgressText.Text = "正在上传…";
+        Services.BackupActivity.Start("WebDAV 备份", entry.Label + " · " + selected.Count + " 个项目", selected.Count);
         try
         {
             using var dav = new Services.WebDavClient(DavUser, DavPass);
@@ -2499,6 +2518,7 @@ public partial class MainWindow : Window
             catch (Exception ex)
             {
                 PbDavProgressText.Text = "远端不可写：" + ex.Message;
+                Services.BackupActivity.Finish(false, "远端不可写：" + ex.Message);
                 Toast("远端不可写（WebDAV 需要写权限）：" + ex.Message);
                 return;
             }
@@ -2508,12 +2528,14 @@ public partial class MainWindow : Window
             foreach (var r in selected)
             {
                 PbDavProgressText.Text = "正在上传 " + r.Title + "…";
+                Services.BackupActivity.Status("正在上传 " + r.Title, selected.IndexOf(r) + 1, selected.Count);
+                Services.BackupActivity.Log("上传 " + r.Title);
                 var tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
                     Services.BackupRunner.SafeName(r.Title) + ".dshproj");
                 var project = _pbAll.FirstOrDefault(p => p.Path == r.Path);
                 if (project == null) continue;
                 var (ok, msg) = Services.ProjectMigration.Export(ToProjectInfo(project), tmp, true, null, home);
-                if (!ok) { PbDavProgressText.Text = r.Title + " 导出失败：" + msg; continue; }
+                if (!ok) { PbDavProgressText.Text = r.Title + " 导出失败：" + msg; Services.BackupActivity.Log("导出失败：" + r.Title + " · " + msg); continue; }
                 await dav.UploadAsync(tmp, devicesDir + "/" + System.IO.Path.GetFileName(tmp));
                 records.RemoveAll(x => x.ProjectPath.Equals(r.Path, StringComparison.OrdinalIgnoreCase)
                                        && x.Kind == "webdav");
@@ -2526,12 +2548,15 @@ public partial class MainWindow : Window
             }
             Services.ProjectCatalog.SaveBackups(records);
             PbDavProgressText.Text = "上传完成";
+            Services.BackupActivity.Finish(true, "WebDAV 备份完成：" + selected.Count + " 个项目");
+            RefreshBackupDashboard();
             Toast("WebDAV 备份完成：" + selected.Count + " 个项目");
             LoadPbProjects();
         }
         catch (Exception ex)
         {
             PbDavProgressText.Text = "上传失败：" + ex.Message;
+            Services.BackupActivity.Finish(false, "上传失败：" + ex.Message);
             Toast("WebDAV 上传失败：" + ex.Message);
         }
     }
@@ -2563,6 +2588,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             PbDavProgressText.Text = "读取失败：" + ex.Message;
+            Services.BackupActivity.Finish(false, "读取失败：" + ex.Message);
         }
     }
 
@@ -2571,12 +2597,14 @@ public partial class MainWindow : Window
         var url = (sender as Button)?.Tag as string;
         if (string.IsNullOrEmpty(url)) return;
         PbDavProgressText.Text = "正在下载…";
+        Services.BackupActivity.Start("WebDAV 恢复", "下载备份包");
         try
         {
             var local = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
                 "dav-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".dshproj");
             using (var dav = new Services.WebDavClient(DavUser, DavPass))
                 await dav.DownloadAsync(url, local);
+            Services.BackupActivity.Finish(true, "已下载，等待导入");
             PbDavProgressText.Text = "已下载，选择导入位置";
             PbImpPath.Text = local;
             var m = Services.ProjectMigration.ReadManifest(local);
@@ -2628,6 +2656,89 @@ public partial class MainWindow : Window
             PbDavStatus.Text = "连接失败：" + ex.Message;
             PbDavStatus.Foreground = (Brush)FindResource("Danger");
         }
+    }
+
+    // ------------------------------------------------ 备份仪表盘（进行中 + 实例备份率 + 项目明细）
+
+    private void OnBdRefresh(object sender, RoutedEventArgs e) => RefreshBackupDashboard();
+
+    private void RefreshBackupDashboard()
+    {
+        try
+        {
+            var entries = Services.InstanceRegistry.Load();
+            var records = Services.ProjectCatalog.LoadBackups();
+            var instRows = new List<ViewModels.BdInstanceVm>();
+            var projRows = new List<ViewModels.BdProjectVm>();
+            int totalProjects = 0, totalBacked = 0;
+            foreach (var inst in entries)
+            {
+                var projects = Services.ProjectCatalog.ListProjects(inst, false);
+                if (projects.Count == 0) continue;
+                int backed = 0, localCount = 0, davCount = 0;
+                foreach (var p in projects)
+                {
+                    var recs = records
+                        .Where(r => r.ProjectPath.Equals(p.Path, StringComparison.OrdinalIgnoreCase)
+                                    && r.Status == "ok")
+                        .ToList();
+                    var local = recs.Where(r => r.Kind == "local").OrderByDescending(r => r.CreatedAt).FirstOrDefault();
+                    var dav = recs.Where(r => r.Kind == "webdav").OrderByDescending(r => r.CreatedAt).FirstOrDefault();
+                    var last = recs.OrderByDescending(r => r.CreatedAt).FirstOrDefault();
+                    if (local != null || dav != null) backed++;
+                    if (local != null) localCount++;
+                    if (dav != null) davCount++;
+                    projRows.Add(new ViewModels.BdProjectVm
+                    {
+                        Instance = inst.Label,
+                        Title = p.Title,
+                        LocalText = local != null ? "本地 ✔ " + local.CreatedAt.ToString("MM-dd HH:mm") : "本地 —",
+                        DavText = dav != null ? "WebDAV ✔ " + dav.CreatedAt.ToString("MM-dd HH:mm") : "WebDAV —",
+                        LastText = last != null ? "最近 " + last.CreatedAt.ToString("MM-dd HH:mm") : "从未备份",
+                        LocationText = last != null ? System.IO.Path.GetFileName(last.File) : "",
+                    });
+                }
+                totalProjects += projects.Count;
+                totalBacked += backed;
+                var rate = projects.Count == 0 ? 0 : backed * 100.0 / projects.Count;
+                instRows.Add(new ViewModels.BdInstanceVm
+                {
+                    Label = inst.Label,
+                    CountText = projects.Count + " 个项目 · 本地 " + localCount + " · WebDAV " + davCount,
+                    Percent = rate,
+                    RateText = (int)Math.Round(rate) + "%",
+                    DetailText = backed + "/" + projects.Count + " 已备份",
+                });
+            }
+            BdInstances.ItemsSource = instRows;
+            BdProjects.ItemsSource = projRows;
+            BdSummary.Text = totalProjects == 0
+                ? "暂无项目"
+                : "共 " + totalProjects + " 个项目 · 已备份 " + totalBacked
+                  + " · 备份率 " + (int)Math.Round(totalBacked * 100.0 / totalProjects) + "%";
+            RefreshBackupActive();
+        }
+        catch (Exception ex) { Diag("backup dashboard failed: " + ex.Message); }
+    }
+
+    private void RefreshBackupActive()
+    {
+        try
+        {
+            var s = Services.BackupActivity.Current();
+            if (!s.Running && s.FinishedAt == null) { BdActivePanel.Visibility = Visibility.Collapsed; return; }
+            BdActivePanel.Visibility = Visibility.Visible;
+            BdActiveTitle.Text = s.Kind + " · " + s.Title;
+            BdActiveMeta.Text = s.Running
+                ? (s.Total > 0 ? s.Done + "/" + s.Total + " · 进行中" : "进行中")
+                : (s.LastOk == true ? "✔ 已完成" : "✘ 已结束");
+            BdActiveBar.Visibility = s.Total > 0 ? Visibility.Visible : Visibility.Collapsed;
+            BdActiveBar.Maximum = Math.Max(1, s.Total);
+            BdActiveBar.Value = Math.Max(0, Math.Min(s.Done, BdActiveBar.Maximum));
+            BdActiveLog.Text = string.Join("\n",
+                s.LogTail.Skip(Math.Max(0, s.LogTail.Count - 6)));
+        }
+        catch { }
     }
 
     private void EnsureBackupTimer()
@@ -2787,6 +2898,7 @@ public partial class MainWindow : Window
             PbExpPercent.Text = (int)percent + "%";
         }
         Stage("正在打包会话历史", 10);
+        Services.BackupActivity.Start("导出迁移", project.Title);
 
         System.Threading.Tasks.Task.Run(() =>
         {
@@ -2794,6 +2906,7 @@ public partial class MainWindow : Window
                 s => Dispatcher.BeginInvoke(new Action(() =>
                 {
                     PbExpStage.Text = s;
+            Services.BackupActivity.Log(s);
                     PbExpBar.Value = Math.Min(90, PbExpBar.Value + 12);
                     PbExpPercent.Text = (int)PbExpBar.Value + "%";
                 })), home, token, includeAttachments);
@@ -2806,12 +2919,15 @@ public partial class MainWindow : Window
                     PbExpDonePath.Text = outFile;
                     PbExportOptions.Visibility = Visibility.Collapsed;
                     Toast("导出完成");
+                    Services.BackupActivity.Finish(true, "导出完成：" + project.Title);
+                    RefreshBackupDashboard();
                     Services.TaskLog.Append("export", "导出完成：" + project.Title, outFile);
                 }
                 else
                 {
                     PbExportProgress.Visibility = Visibility.Collapsed;
                     PbExportOptions.Visibility = Visibility.Visible;
+                    Services.BackupActivity.Finish(false, msg);
                     Toast(msg);
                 }
             }));
@@ -2922,12 +3038,14 @@ public partial class MainWindow : Window
         PbImportDone.Visibility = Visibility.Collapsed;
         PbImpStage.Text = "正在解包备份";
         PbImpBar.Value = 8;
+        Services.BackupActivity.Start("恢复/导入", System.IO.Path.GetFileName(bundle));
         System.Threading.Tasks.Task.Run(() =>
         {
             var (ok, msg) = Services.ProjectMigration.Import(bundle, dir,
                 s => Dispatcher.BeginInvoke(new Action(() =>
                 {
                     PbImpStage.Text = s;
+                    Services.BackupActivity.Log(s);
                     PbImpBar.Value = Math.Min(92, PbImpBar.Value + 18);
                 })), home, mergePath);
             Dispatcher.BeginInvoke(new Action(() =>
@@ -2938,10 +3056,12 @@ public partial class MainWindow : Window
                     PbImportDone.Visibility = Visibility.Visible;
                     PbImpDoneText.Text = msg;
                     Toast("已导入");
+                    Services.BackupActivity.Finish(true, "恢复完成：" + msg);
+                    RefreshBackupDashboard();
                     Services.TaskLog.Append("import", "恢复完成：" + msg, bundle);
                     LoadPbProjects();
                 }
-                else Toast(msg);
+                else { Toast(msg); Services.BackupActivity.Finish(false, msg); }
             }));
         });
     }
@@ -4770,3 +4890,8 @@ public partial class MainWindow : Window
     }
 
 }
+
+
+
+
+
