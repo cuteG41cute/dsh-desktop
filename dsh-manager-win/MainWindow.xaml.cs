@@ -1747,50 +1747,17 @@ public partial class MainWindow : Window
         {
             var inst = _current;
             var win = new UpdateWindow(inst) { Owner = this };
-            if (win.ShowDialog() != true) { Toast("已取消"); return; }
-
-            _ = ApplySelectedVersionsAsync(inst, win.SelectedDsh, win.SelectedNode);
+            win.ShowDialog();
+            if (win.Applied)
+            {
+                ReloadInstances();
+                Toast("✔ 版本已应用；重启服务后生效");
+            }
         }
         catch (Exception ex)
         {
             Diag("check-update failed: " + ex);
             Toast("检查更新失败：" + ex.Message);
-        }
-    }
-
-    private async System.Threading.Tasks.Task ApplySelectedVersionsAsync(
-        DshInstance inst, string dshVersion, string nodeVersion)
-    {
-        try
-        {
-            if (!InstanceActions.IsManaged(inst))
-            {
-                Toast("系统安装（" + inst.Source + "）不受管理器改动");
-                return;
-            }
-            if (!string.IsNullOrWhiteSpace(nodeVersion))
-            {
-                Toast("正在切换便携 Node 到 " + nodeVersion + "…");
-                var (nok, nmsg) = await VersionCatalog.InstallPortableNodeAsync(inst.Dir, nodeVersion, l => Diag(l));
-                Toast((nok ? "✔ " : "✘ ") + nmsg);
-                if (!nok) return;
-            }
-            if (!string.IsNullOrWhiteSpace(dshVersion))
-            {
-                Toast("正在切换到 dsh " + dshVersion + "…");
-                var (ok, msg) = await InstanceActions.UpdateAsync(inst, l => Diag(l), dshVersion);
-                ReloadInstances();
-                if (Quick3Sub != null && ok) Quick3Sub.Text = "当前版本 dsh " + dshVersion;
-                Toast((ok ? "✔ " : "✘ ") + msg);
-            }
-            else if (!string.IsNullOrWhiteSpace(nodeVersion))
-                Toast("Node 已切换；重启服务后生效");
-            else Toast("未选择要变更的版本");
-        }
-        catch (Exception ex)
-        {
-            Diag("apply versions failed: " + ex);
-            Toast("应用失败：" + ex.Message);
         }
     }
 
