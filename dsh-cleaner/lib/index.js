@@ -469,6 +469,13 @@ export class CleanerService extends Service {
     if (!handle) {
       throw new Error('这个会话不在任何工作区登记里：它已从列表移除（记录仍保留），可在「已从列表移除」一栏把它移入回收站')
     }
+    // [维护注释 2026-12-13 · 维护第一轮] detachSession 是 **Workspace 实体方法**：
+    // 定义在 @deepseek-ai/dsh-workspace/lib/types/entity.js（0.3.0-rc.1 实测位于
+    // entity.js:113 `async detachSession(sessionId)`），由 workspaceRegistry.get(id)
+    // 返回的实体句柄携带。它不是 workspaceRegistry 服务本身的方法，在服务目录/
+    // 注册表接口里查不到 detachSession 属正常现象，不要据此误判为「API 已失效」。
+    // 本文件另外两处调用（deleteWorkspace 里的循环摘除、detachByTitle 里的按标题
+    // 摘除）走的是同一个实体方法。
     await handle.detachSession(sessionId)   // 产品原生：只摘登记，走 storage 写链并广播变更
     return {
       ok: true,
