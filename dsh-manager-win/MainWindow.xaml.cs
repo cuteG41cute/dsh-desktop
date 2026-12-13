@@ -2526,6 +2526,7 @@ public partial class MainWindow : Window
         var devicesDir = DavBase + "/dsh-backup/" + Environment.MachineName.ToLowerInvariant();
         PbDavProgressText.Text = "正在上传…";
         Services.BackupActivity.Start("WebDAV 备份", entry.Label + " · " + selected.Count + " 个项目", selected.Count);
+        Services.BackupActivity.Enqueue("WebDAV 备份", selected.Select(r => r.Title));
         try
         {
             using var dav = new Services.WebDavClient(DavUser, DavPass);
@@ -2551,12 +2552,14 @@ public partial class MainWindow : Window
                 PbDavProgressText.Text = "正在上传 " + r.Title + "…";
                 Services.BackupActivity.Status("正在上传 " + r.Title, selected.IndexOf(r) + 1, selected.Count);
                 Services.BackupActivity.Log("上传 " + r.Title);
+                Services.BackupActivity.BeginJob(r.Title);
                 var tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
                     Services.BackupRunner.SafeName(r.Title) + ".dshproj");
                 var project = _pbAll.FirstOrDefault(p => p.Path == r.Path);
                 if (project == null) continue;
-                var (ok, msg) = Services.ProjectMigration.Export(ToProjectInfo(project), tmp, true, null, home);
-                if (!ok) { PbDavProgressText.Text = r.Title + " 导出失败：" + msg; Services.BackupActivity.Log("导出失败：" + r.Title + " · " + msg); continue; }
+                var (ok, msg) = await System.Threading.Tasks.Task.Run(() =>
+                    Services.ProjectMigration.Export(ToProjectInfo(project), tmp, true, null, home));
+                if (!ok) { PbDavProgressText.Text = r.Title + " 导出失败：" + msg; Services.BackupActivity.Log("导出失败：" + r.Title + " · " + msg); Services.BackupActivity.CompleteJob(r.Title, false, msg); continue; }
                 await dav.UploadAsync(tmp, devicesDir + "/" + System.IO.Path.GetFileName(tmp));
                 records.RemoveAll(x => x.ProjectPath.Equals(r.Path, StringComparison.OrdinalIgnoreCase)
                                        && x.Kind == "webdav");
@@ -2564,6 +2567,7 @@ public partial class MainWindow : Window
                     devicesDir + "/" + System.IO.Path.GetFileName(tmp),
                     "win-" + Environment.MachineName.ToLowerInvariant(), DateTime.Now,
                     new FileInfo(tmp).Length, "", "ok"));
+                Services.BackupActivity.CompleteJob(r.Title, true, "已上传");
                 Services.TaskLog.Append("webdav", "已上传备份：" + r.Title, devicesDir);
                 try { File.Delete(tmp); } catch { }
             }
