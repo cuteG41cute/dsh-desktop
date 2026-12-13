@@ -146,6 +146,9 @@ window.__ModuleLoader__.load({
           '移入回收站',
           () => run('ws:' + ws.id, 'delete-workspace', { workspaceId: ws.id }, (res) => {
             setNonce((n) => n + 1);
+            // [维护 2026-12-13 · 第二轮] 陈旧登记（项目路径已不存在）：宿主只移除
+            // 了登记、没有搬进回收站，提示语要跟着变，不能再说「已移入回收站」
+            if (res && res.stale) { alertBox(res.note || '登记已移除（项目路径已不存在），未移动任何文件'); return; }
             alertBox('已移入回收站：\n' + (res.recycleEntry || '') + '\n' + (res.recycleBin || ''));
           }),
         );
@@ -407,7 +410,10 @@ window.__ModuleLoader__.load({
                 '移入回收站',
                 () => {
                   deleteWorkspaceByTitle(who.title).then((res) => {
-                    if (res && res.ok) { alertBox('已移入回收站：\n' + (res.recycleEntry || '')); return; }
+                    if (res && res.ok) {
+                      if (res.stale) { alertBox(res.note || '登记已移除（项目路径已不存在），未移动任何文件'); return; }
+                      alertBox('已移入回收站：\n' + (res.recycleEntry || '')); return;
+                    }
                     alertBox('删除失败：' + ((res && res.reason) || '未知错误'));
                   });
                 },

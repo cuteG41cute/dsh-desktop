@@ -323,12 +323,23 @@ export class CleanerService extends Service {
     }
   }
 
-  /** 项目路径的硬性安全检查：命中任何一条都拒绝搬运。 */
-  assertProjectPathSafe(projectPath) {
+  /**
+   * 项目路径的硬性安全检查：命中任何一条都拒绝搬运。
+   *
+   * [维护修复 2026-12-13 · 维护第二轮] 新增 options.allowMissing：为 true 时
+   * 「路径不存在」不再作为拒绝理由——仅供 deleteWorkspace 清理指向不存在
+   * 路径的陈旧登记使用。其余全部护栏（驱动器根 / 用户主目录 / DSH 主目录 /
+   * 回收站 / 进程 cwd / 系统与用户目录清单）原样保留，一条都没有放松；
+   * 路径存在但不是文件夹时依旧拒绝。
+   */
+  assertProjectPathSafe(projectPath, options = {}) {
     if (!projectPath || projectPath.trim() === '') throw new Error('工作区没有可用的项目路径')
-    if (!existsSync(projectPath)) throw new Error(`项目路径不存在：${projectPath}`)
-    if (!statSync(projectPath).isDirectory()) throw new Error(`项目路径不是文件夹：${projectPath}`)
     const p = resolve(projectPath)
+    if (existsSync(p)) {
+      if (!statSync(p).isDirectory()) throw new Error(`项目路径不是文件夹：${projectPath}`)
+    } else if (options.allowMissing !== true) {
+      throw new Error(`项目路径不存在：${projectPath}`)
+    }
     if (samePath(p, parse(p).root)) throw new Error(`拒绝搬运驱动器根目录：${p}`)
     if (samePath(p, homedir())) throw new Error(`拒绝搬运用户主目录：${p}`)
     if (samePath(p, dshHome())) throw new Error(`拒绝搬运 DSH 主目录：${p}`)
@@ -499,7 +510,31 @@ export class CleanerService extends Service {
     const sessionIds = [...handle.sessionIds]
     for (const sid of sessionIds) this.assertNotOpen(sid)
     const projectPath = handle.path
-    this.assertProjectPathSafe(projectPath)
+    // [维护修复 2026-12-13 · 维护第二轮] 容忍陈旧登记：物理路径可能已经不存在——
+    // 例如旧版 selftest 的残留（restore() 把临时项目重新登记过，而临时目录随后
+    // 被清掉，留下指向不存在路径的登记 8afdf860）。旧代码在这里直接抛
+    // 「项目路径不存在」，导致用户在面板里永远删不掉这类登记。路径不存在时：
+    // 不做任何搬运，只移除登记；安全护栏照常全查（allowMissing 只放松
+    // 「必须存在」这一条，目录类护栏一条都没有放松）。
+    const projectMissing = !existsSync(projectPath)
+    this.assertProjectPathSafe(projectPath, { allowMissing: projectMissing })
+    if (projectMissing) {
+      for (const sid of sessionIds) {
+        try { await handle.detachSession(sid) } catch { }
+      }
+      const deleted = await this.ctx.workspaceRegistry.delete(workspaceId)
+      return {
+        ok: true,
+        deleted: deleted !== false,
+        stale: true,
+        moved: 'none',
+        project: projectPath,
+        sessions: 0,
+        recycleEntry: null,
+        freed: 0,
+        note: `项目路径已不存在（${projectPath}），仅移除工作区登记，未移动任何文件`,
+      }
+    }
 
     const recordsDirName = sessionIds.length > 0 ? (this.recordsDirNameOf(sessionIds[0]) || null) : null
     const title = handle.title || basename(projectPath)
@@ -785,14 +820,51 @@ export class CleanerService extends Service {
     result.restored = back.ok === true && existsSync(probeBack) && readFileSync(probeBack, 'utf8') === 'CYCLE-PROBE'
     result.recycleBin = recycleBin()
 
-    // 清理自检痕迹（登记 + 临时目录）
+    // [维护修复 2026-12-13 · 维护第二轮] 清理自检痕迹（登记 + 临时目录）。
+    // 旧版把整个循环包在一个吞掉一切的大 try/catch 里：restore() 会把临时
+    // 项目用**新 id** 重新登记回 registry，移除登记一旦失败（或 list() 本身
+    // 抛错），异常被静默吞掉，留下指向不存在路径的陈旧登记（教训：8afdf860，
+    // 2026-12-13；%TEMP% 里 2026-10-08 留下的两个 dsh-cleaner-* 目录也是
+    // 旧版吞异常所致）。现在：
+    //   · 按路径匹配而不是按旧 id——重新登记的那条 id 不同、路径相同；
+    //   · 逐条 try/catch，失败原因记进 result.cleanup，一条失败不中断其余；
+    //   · 清理完复查并把结果写进 result.clean——「selftest 结束不留任何
+    //     登记」是验收标准，不再靠静默假设。
+    const cleanupErrors = []
+    const isSelftestPath = (w) => {
+      const p = String((w && w.path) || '')
+      return p !== '' && (samePath(p, projectDir) || samePath(p, dir))
+    }
+    let matches = []
     try {
-      for (const w of this.ctx.workspaceRegistry.list()) {
-        if (samePath(w.path, projectDir) || samePath(w.path, dir)) await this.ctx.workspaceRegistry.delete(String(w.id))
+      matches = this.ctx.workspaceRegistry.list().filter(isSelftestPath)
+    } catch (error) {
+      cleanupErrors.push(`枚举工作区登记失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+    for (const w of matches) {
+      try {
+        const removed = await this.ctx.workspaceRegistry.delete(String(w.id))
+        if (removed === false) cleanupErrors.push(`登记 ${w.id} 移除未生效（registry 返回 false）`)
+      } catch (error) {
+        cleanupErrors.push(`移除登记 ${w.id} 失败：${error instanceof Error ? error.message : String(error)}`)
       }
-    } catch { }
-    try { rmSync(projectDir, { recursive: true, force: true }) } catch { }
-    try { rmSync(dir, { recursive: true, force: true }) } catch { }
+    }
+    for (const [label, target] of [['搬家循环', projectDir], ['登记自检', dir]]) {
+      try { rmSync(target, { recursive: true, force: true }) } catch (error) {
+        cleanupErrors.push(`删除临时目录（${label}：${target}）失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    result.cleanup = cleanupErrors
+    result.cleanupOk = cleanupErrors.length === 0
+    try {
+      const left = this.ctx.workspaceRegistry.list().filter(isSelftestPath)
+      result.clean = left.length === 0
+      if (left.length > 0) result.leftovers = left.map((w) => String(w.id))
+    } catch (error) {
+      result.clean = false
+      cleanupErrors.push(`复查工作区登记失败：${error instanceof Error ? error.message : String(error)}`)
+      result.cleanupOk = false
+    }
 
     result.ok = Object.entries(result).every(([k, v]) => k === 'recycleBin' || v !== false)
     return result
