@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace DshManager.Services;
@@ -301,7 +302,13 @@ public static class DshHost
         Trace.WriteLine("[dsh-manager] stop pid=" + pid + " port=" + inst.Port);
         try
         {
-            var psi = new ProcessStartInfo("taskkill", "/PID " + pid + " /T /F")
+            // 祖先保护：若目标进程是管理器自己的祖先（管理器由该实例的 shell 拉起），
+            // taskkill /T 会连带杀掉管理器自己。此时只杀目标进程本身，不带 /T。
+            var ancestors = GetAncestorPids(Environment.ProcessId, 20);
+            var isAncestor = ancestors.Contains(pid);
+            Trace.WriteLine("[dsh-manager] stop ancestor? " + isAncestor + " (ancestors=" + ancestors.Count + ")");
+            var args = isAncestor ? "/PID " + pid + " /F" : "/PID " + pid + " /T /F";
+            var psi = new ProcessStartInfo("taskkill", args)
             {
                 CreateNoWindow = true, UseShellExecute = false,
                 RedirectStandardOutput = true, RedirectStandardError = true,
@@ -325,6 +332,83 @@ public static class DshHost
             return false;
         }
     }
+
+    #region 祖先进程检测（Toolhelp32，无新依赖）
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ProcessEntry32
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public UIntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool Process32First(IntPtr hSnapshot, ref ProcessEntry32 lppe);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool Process32Next(IntPtr hSnapshot, ref ProcessEntry32 lppe);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    private const uint Th32csSnapProcess = 0x00000002;
+
+    /// <summary>
+    /// 收集 startPid 的祖先 PID 集合（向上最多 maxLevels 层）。
+    /// 用 Toolhelp32 进程快照建立 pid→ppid 映射，失败时返回空集合（调用方按“非祖先”处理，保持原有 /T 行为）。
+    /// </summary>
+    private static HashSet<int> GetAncestorPids(int startPid, int maxLevels)
+    {
+        var result = new HashSet<int>();
+        try
+        {
+            var parents = new Dictionary<int, int>();
+            var snap = CreateToolhelp32Snapshot(Th32csSnapProcess, 0);
+            if (snap == IntPtr.Zero || snap == new IntPtr(-1)) return result;
+            try
+            {
+                var entry = new ProcessEntry32 { dwSize = (uint)Marshal.SizeOf<ProcessEntry32>() };
+                if (Process32First(snap, ref entry))
+                {
+                    do
+                    {
+                        parents[(int)entry.th32ProcessID] = (int)entry.th32ParentProcessID;
+                    }
+                    while (Process32Next(snap, ref entry));
+                }
+            }
+            finally { CloseHandle(snap); }
+
+            var cur = startPid;
+            for (var i = 0; i < maxLevels; i++)
+            {
+                if (!parents.TryGetValue(cur, out var parent)) break;
+                if (parent <= 0 || parent == cur) break;
+                if (!result.Add(parent)) break; // 防环
+                cur = parent;
+            }
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine("[dsh-manager] GetAncestorPids 失败，按非祖先处理：" + ex.Message);
+            result.Clear();
+        }
+        return result;
+    }
+
+    #endregion
 
     /// <summary>
     /// 打开窗口 = 管理器自己的内置会话窗口（DshWebWindow，WebView2 装在管理器进程里）。
