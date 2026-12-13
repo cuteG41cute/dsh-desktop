@@ -12,6 +12,7 @@ using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using System.Threading;
 using DshManager.Services;
 
 namespace DshManager;
@@ -1782,10 +1783,14 @@ public partial class MainWindow : Window
     // ------------------------------------------------ 仪表盘里的升级进度（不阻塞管理器）
 
     private bool _upgradeRunning;
+    /// <summary>升级卡片上一次写日志的时刻（Ticks）：心跳靠它判断「N 秒无新输出」。</summary>
+    private long _upgradeLastLogTicks;
 
     /// <summary>
     /// 真正的升级动作：在主窗口里异步跑，进度写进仪表盘的「升级进度」卡片，
     /// 管理器其余部分照常可用（不再用模态窗口卡住整个界面）。
+    /// dsh 版本升级走本地包缓存：首次下载带进度条，同版本第二次直接命中缓存本地安装；
+    /// 下载/安装全程后台跑，UI 线程不同步等待，npm 安静期由心跳日志兜底。
     /// </summary>
     private async void StartInstanceUpgrade(DshInstance inst, string dshVersion, string nodeVersion)
     {
@@ -1796,8 +1801,16 @@ public partial class MainWindow : Window
         UpgradeStep.Text = "准备中…";
         UpgradeLog.Text = "";
         UpgradeCloseBtn.IsEnabled = false;
+        ResetUpgradeBar();
+        Interlocked.Exchange(ref _upgradeLastLogTicks, DateTime.Now.Ticks);
         // 切回仪表盘，让用户看得到进度
         try { ShowPage("overview"); } catch { }
+
+        // 心跳：升级日志 10 秒没有新增就贴一条「已等待 Ns」，
+        // npm/安装阶段长时间静默时卡片不会看起来像卡死。升级结束即停。
+        var hbCts = new CancellationTokenSource();
+        var heartbeat = System.Threading.Tasks.Task.Run(() => UpgradeHeartbeatAsync(hbCts.Token));
+
         try
         {
             var ok = true;
@@ -1812,9 +1825,29 @@ public partial class MainWindow : Window
             }
             if (ok && !string.IsNullOrWhiteSpace(dshVersion))
             {
+                // 本地包缓存：具体版本先把 tgz 弄到本地（命中缓存零下载），
+                // 下载失败不中断升级——回退原有的在线安装路径。
+                string localTarball = null;
+                if (dshVersion != "latest")
+                {
+                    AppendUpgradeLog("检查本地包缓存（dsh " + dshVersion + "）…");
+                    var (cok, cpath, cmsg) = await PackageCache.EnsureAsync(
+                        dshVersion, OnDownloadProgress, AppendUpgradeLog);
+                    if (cok)
+                    {
+                        localTarball = cpath;
+                        if (cmsg == "命中本地缓存") UpgradeStep.Text = "命中本地缓存，跳过下载";
+                    }
+                    else
+                    {
+                        AppendUpgradeLog("下载包失败：" + cmsg);
+                        UpgradeStep.Text = "下载失败，回退在线安装：" + cmsg;
+                        ResetUpgradeBar();
+                    }
+                }
                 AppendUpgradeLog("切换 dsh 到 " + dshVersion + " …");
                 var (dok, dmsg) = await Services.InstanceActions.UpdateAsync(
-                    inst, AppendUpgradeLog, dshVersion);
+                    inst, AppendUpgradeLog, dshVersion, localTarball);
                 AppendUpgradeLog(dmsg);
                 if (!dok) { ok = false; failMsg = dmsg; }
             }
@@ -1838,15 +1871,72 @@ public partial class MainWindow : Window
         }
         finally
         {
+            hbCts.Cancel();
+            try { await heartbeat; } catch { }
+            hbCts.Dispose();
             _upgradeRunning = false;
             UpgradeCloseBtn.IsEnabled = true;
+            ResetUpgradeBar();
         }
+    }
+
+    /// <summary>升级心跳循环：每 10 秒看一次，日志 ≥10 秒无新增就贴一条等待提示。</summary>
+    private async System.Threading.Tasks.Task UpgradeHeartbeatAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try { await System.Threading.Tasks.Task.Delay(TimeSpan.FromSeconds(10), ct); }
+            catch { break; }
+            var last = new DateTime(Interlocked.Read(ref _upgradeLastLogTicks));
+            if (last.Year <= 1900) continue;
+            var idle = (DateTime.Now - last).TotalSeconds;
+            if (idle >= 10)
+                AppendUpgradeLog("[dsh-manager] 安装中… 已等待 " + (int)idle + "s（无新输出）");
+        }
+    }
+
+    /// <summary>下载进度回调（后台线程调进来）：更新进度条与步骤文字。总长未知时切不确定态。</summary>
+    private void OnDownloadProgress(long got, long total)
+    {
+        void upd()
+        {
+            try
+            {
+                if (total > 0)
+                {
+                    var pct = Math.Min(100.0, got * 100.0 / total);
+                    UpgradeBar.IsIndeterminate = false;
+                    UpgradeBar.Value = pct;
+                    UpgradeBar.Visibility = Visibility.Visible;
+                    UpgradeStep.Text = "下载安装包 " + pct.ToString("0.0") + "%（已下载 "
+                        + (got / 1048576.0).ToString("0.0") + " MB / 共 "
+                        + (total / 1048576.0).ToString("0.0") + " MB）";
+                }
+                else
+                {
+                    UpgradeBar.IsIndeterminate = true;
+                    UpgradeBar.Visibility = Visibility.Visible;
+                    UpgradeStep.Text = "下载中… 已 " + (got / 1048576.0).ToString("0.0") + " MB";
+                }
+            }
+            catch { }
+        }
+        if (Dispatcher.CheckAccess()) upd();
+        else Dispatcher.BeginInvoke(new Action(upd));
+    }
+
+    private void ResetUpgradeBar()
+    {
+        UpgradeBar.IsIndeterminate = false;
+        UpgradeBar.Value = 0;
+        UpgradeBar.Visibility = Visibility.Collapsed;
     }
 
     /// <summary>把安装器输出一行行贴到仪表盘的进度卡片，并按关键词粗粒度显示当前阶段。</summary>
     private void AppendUpgradeLog(string line)
     {
         if (string.IsNullOrWhiteSpace(line)) return;
+        Interlocked.Exchange(ref _upgradeLastLogTicks, DateTime.Now.Ticks);
         void add()
         {
             try

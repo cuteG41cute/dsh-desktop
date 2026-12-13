@@ -43,10 +43,12 @@ public static class InstanceInstaller
     /// <summary>
     /// 在 dir 里安装 dsh。version 为空或 "latest" 就装最新版。
     /// 返回 (ok, 说明)。log 会收到 npm 的实时输出（用来显示在对话框里）。
+    /// localTarball 非空且文件存在时：跳过从 registry 拉包，直接用本地 tgz 安装
+    /// （npm install "&lt;tarball&gt;" --prefix dir），依赖解析仍走 registry。
     /// </summary>
     public static async Task<(bool Ok, string Message)> InstallAsync(
         string dir, string version, Action<string> log, int port,
-        string nodeVersion = VersionCatalog.SystemNode)
+        string nodeVersion = VersionCatalog.SystemNode, string localTarball = null)
     {
         var npm = FindNpm();
         if (string.IsNullOrWhiteSpace(dir)) return (false, "没有指定安装目录");
@@ -62,6 +64,13 @@ public static class InstanceInstaller
         var spec = string.IsNullOrWhiteSpace(version) || version == "latest"
             ? "@deepseek-ai/dsh@latest"
             : "@deepseek-ai/dsh@" + version.Trim();
+        var useLocal = !string.IsNullOrWhiteSpace(localTarball) && File.Exists(localTarball);
+        if (useLocal)
+        {
+            // 本地包缓存命中（或刚下载好）：npm 不用再从 registry 拉这个包本体
+            log("使用本地安装包：" + localTarball);
+            spec = localTarball;
+        }
 
         try
         {
@@ -102,6 +111,19 @@ public static class InstanceInstaller
             proc.BeginErrorReadLine();
 
             using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromMinutes(10));
+            // 心跳：npm 拉依赖/装包时可能长时间一个字都不吐（--loglevel=error 尤其安静），
+            // 上层界面靠这条日志确认「还活着」，而不是静止在某个阶段不动。
+            using var hbCts = new System.Threading.CancellationTokenSource();
+            var sw = Stopwatch.StartNew();
+            var heartbeat = Task.Run(async () =>
+            {
+                while (!hbCts.IsCancellationRequested && !proc.HasExited)
+                {
+                    try { await Task.Delay(TimeSpan.FromSeconds(15), hbCts.Token); } catch { break; }
+                    if (proc.HasExited) break;
+                    try { log("[dsh-manager] 安装中… 已等待 " + (int)sw.Elapsed.TotalSeconds + "s"); } catch { }
+                }
+            });
             try
             {
                 await proc.WaitForExitAsync(cts.Token);
@@ -110,6 +132,10 @@ public static class InstanceInstaller
             {
                 try { proc.Kill(true); } catch { }
                 return (false, "安装超过 10 分钟，已中止");
+            }
+            finally
+            {
+                hbCts.Cancel();
             }
             if (proc.ExitCode != 0)
                 return (false, "npm 退出码 " + proc.ExitCode + "：" + LastLines(buffer.ToString(), 3));

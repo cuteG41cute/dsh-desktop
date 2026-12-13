@@ -17,8 +17,10 @@ public static class InstanceActions
         return reg != null;
     }
 
-    /// <summary>更新：管理器创建的实例直接用 npm 重装最新版；其它安装给出手动命令。</summary>
-    public static async Task<(bool Ok, string Message)> UpdateAsync(DshInstance inst, Action<string> log, string version = "latest")
+    /// <summary>更新：管理器创建的实例直接用 npm 重装最新版；其它安装给出手动命令。
+    /// localTarball 非空时优先用本地缓存的 tgz 安装（跳过从 registry 拉包本体）。</summary>
+    public static async Task<(bool Ok, string Message)> UpdateAsync(DshInstance inst, Action<string> log,
+        string version = "latest", string localTarball = null)
     {
         if (!IsManaged(inst))
         {
@@ -27,7 +29,8 @@ public static class InstanceActions
         }
         if (inst.Running) DshHost.Stop(inst, out _);
         var target = string.IsNullOrWhiteSpace(version) ? "latest" : version;
-        var (ok, msg) = await InstanceInstaller.InstallAsync(inst.Dir, target, log, inst.Port);
+        var (ok, msg) = await InstanceInstaller.InstallAsync(inst.Dir, target, log, inst.Port,
+            localTarball: localTarball);
         return (ok, ok ? "已切到 dsh " + target + "；重启服务后生效" : msg);
     }
 

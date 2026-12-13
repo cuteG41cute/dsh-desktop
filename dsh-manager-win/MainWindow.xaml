@@ -625,6 +625,8 @@
                                             </StackPanel>
                                         </Grid>
                                     </Border>
+                                    <!-- 下载进度条：有 Content-Length 时走百分比，没有就转不确定态 -->
+                                    <ProgressBar x:Name="UpgradeBar" Height="4" Margin="18,0,18,0" Minimum="0" Maximum="100" Value="0" Visibility="Collapsed" Foreground="{DynamicResource Accent}" Background="Transparent" />
                                     <TextBox x:Name="UpgradeLog" Margin="18,8,18,10" Height="150" IsReadOnly="True"
                                              AcceptsReturn="True" TextWrapping="NoWrap"
                                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
