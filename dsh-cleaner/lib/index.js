@@ -41,6 +41,10 @@ import {
   readdirSync, statSync, mkdirSync, existsSync, renameSync, rmSync,
   readFileSync, writeFileSync, cpSync,
 } from 'node:fs'
+// 异步 realpath 会把 Windows 8.3 短路径名展开成长路径（同步版 realpathSync
+// 与 path.resolve 都不会）。registry 存的路径经过 fs.promises.realpath 规范化，
+// 清理比对必须用同一函数展开，否则短/长路径拼写永远对不上（见 selftest 第三轮修复）。
+import { realpath as fspRealpath } from 'node:fs/promises'
 import { join, basename, dirname, parse, resolve, sep } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 
@@ -830,10 +834,34 @@ export class CleanerService extends Service {
     //   · 逐条 try/catch，失败原因记进 result.cleanup，一条失败不中断其余；
     //   · 清理完复查并把结果写进 result.clean——「selftest 结束不留任何
     //     登记」是验收标准，不再靠静默假设。
+    //
+    // [维护修复 2026-12-13 · 维护第三轮] 修掉两个实锤坑（教训：幽灵登记
+    // 23f095be / 0e98ff3c，两轮 selftest 内部复查都假报 clean=true）：
+    //   1. 路径拼写失配（本次根因，源码+实验双确认）：宿主进程的 TEMP 可能是
+    //      8.3 短路径（C:\Users\TWINBL~1\...），tmpdir() 原样返回短路径；而
+    //      registry 存的是 fs.promises.realpath 规范化后的**长路径**——异步
+    //      realpath 会展开短路径名，realpathSync / resolve() 不会。旧版
+    //      isSelftestPath 用 resolve().toLowerCase() 比对，短 vs 长永远失配：
+    //      清理循环 matches 恒为空（一条错误都不记），复查用同一谓词，于是
+    //      clean=true 是假象，登记从未被删过（物理目录倒是被 rmSync 删了，
+    //      所以看起来像「删了又复活」——实际根本没删）。修法：清理前用异步
+    //      realpath 把两个目标目录展开成与 registry 相同的拼写（此刻目录还在），
+    //      原始拼写一并保留兜底。
+    //   2. 持久层时序防护（延迟复查 + 有界重试）：即便删除当轮生效，也不能
+    //      排除某条并发写路径稍后把含 selftest 条目的旧状态刷回文件。现在清理
+    //      循环结束后：等 200ms → 复查 → 仍有则再删 → 最多 3 轮（200/400/800ms
+    //      递增）；result.clean 以**最终一轮**复查为准，仍有残留时 clean=false
+    //      且 leftovers 列出 id，绝不假报 clean。
     const cleanupErrors = []
+    const canonicalTargets = []
+    for (const target of [projectDir, dir]) {
+      canonicalTargets.push(target)
+      try { canonicalTargets.push(await fspRealpath(target)) } catch { /* 目录不存在或无法解析：原始拼写兜底 */ }
+    }
     const isSelftestPath = (w) => {
       const p = String((w && w.path) || '')
-      return p !== '' && (samePath(p, projectDir) || samePath(p, dir))
+      if (p === '') return false
+      return canonicalTargets.some((t) => samePath(p, t))
     }
     let matches = []
     try {
@@ -854,17 +882,41 @@ export class CleanerService extends Service {
         cleanupErrors.push(`删除临时目录（${label}：${target}）失败：${error instanceof Error ? error.message : String(error)}`)
       }
     }
-    result.cleanup = cleanupErrors
-    result.cleanupOk = cleanupErrors.length === 0
+    // 延迟复查 + 有界重试（防持久层时序 / 登记复活）：
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    let leftovers = []
+    for (const delayMs of [200, 400, 800]) {
+      await sleep(delayMs)
+      let current = []
+      try {
+        current = this.ctx.workspaceRegistry.list().filter(isSelftestPath)
+      } catch (error) {
+        cleanupErrors.push(`延迟复查枚举工作区登记失败：${error instanceof Error ? error.message : String(error)}`)
+        continue
+      }
+      if (current.length === 0) { leftovers = []; break }
+      leftovers = current.map((w) => String(w.id))
+      for (const w of current) {
+        try {
+          const removed = await this.ctx.workspaceRegistry.delete(String(w.id))
+          if (removed === false) cleanupErrors.push(`延迟复查移除未生效（registry 返回 false）：${w.id}`)
+        } catch (error) {
+          cleanupErrors.push(`延迟复查移除登记 ${w.id} 失败：${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    }
+    // 最终复查：result.clean 以这一轮为准（不是首轮），失败绝不假报 clean。
     try {
       const left = this.ctx.workspaceRegistry.list().filter(isSelftestPath)
       result.clean = left.length === 0
-      if (left.length > 0) result.leftovers = left.map((w) => String(w.id))
+      leftovers = left.map((w) => String(w.id))
     } catch (error) {
       result.clean = false
-      cleanupErrors.push(`复查工作区登记失败：${error instanceof Error ? error.message : String(error)}`)
-      result.cleanupOk = false
+      cleanupErrors.push(`最终复查枚举工作区登记失败：${error instanceof Error ? error.message : String(error)}`)
     }
+    if (leftovers.length > 0) result.leftovers = leftovers
+    result.cleanup = cleanupErrors
+    result.cleanupOk = cleanupErrors.length === 0
 
     result.ok = Object.entries(result).every(([k, v]) => k === 'recycleBin' || v !== false)
     return result
