@@ -38,6 +38,7 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        ShutdownMode = ShutdownMode.OnExplicitShutdown;   // 管理器生命周期与实例/窗口解耦，只有托盘「退出」才真正退出
         DispatcherUnhandledException += (_, ex) =>
         {
             Log("unhandled: " + ex.Exception);

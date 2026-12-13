@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -297,6 +297,8 @@ public static class DshHost
             DshDiscovery.Probe(inst);
             return false;
         }
+        if (pid == Environment.ProcessId) { message = "拒绝停止：目标 PID 是管理器自身"; return false; }
+        Trace.WriteLine("[dsh-manager] stop pid=" + pid + " port=" + inst.Port);
         try
         {
             var psi = new ProcessStartInfo("taskkill", "/PID " + pid + " /T /F")
@@ -313,6 +315,7 @@ public static class DshHost
                 DshDiscovery.Probe(inst);
                 if (!inst.Running) break;
             }
+            Trace.WriteLine("[dsh-manager] stop done running=" + inst.Running);
             message = inst.Running ? "已发送结束信号，但端口仍在监听" : "服务已停止（PID " + pid + "）";
             return !inst.Running;
         }
