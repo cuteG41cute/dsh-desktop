@@ -132,11 +132,14 @@ export default {
       const timer = setTimeout(() => { try { ac.abort(new Error('rerank timeout')) } catch { } }, cfg.rerankTimeoutMs)
       try {
         let text = ''
+        // dsh 0.3.0 契约：llm.stream(options) 为单参数，取消信号必须放 options.signal
+        // （第二个参数会被忽略，rerank 超时防护将失效）
         const stream = llm.stream({
           provider: cfg.provider,
           model: cfg.model,
           messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
-        }, ac.signal)
+          signal: ac.signal,
+        })
         for await (const chunk of stream) {
           if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
           else if (chunk?.type === 'text' && typeof chunk.text === 'string') text += chunk.text
