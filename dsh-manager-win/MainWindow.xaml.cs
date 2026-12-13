@@ -1881,6 +1881,11 @@ public partial class MainWindow : Window
     }
 
     /// <summary>升级心跳循环：每 10 秒看一次，日志 ≥10 秒无新增就贴一条等待提示。</summary>
+    /// <remarks>
+    /// 基线语义：_upgradeLastLogTicks = 上一条**真实**日志的时刻（升级开始时初始化为开始时刻），
+    /// 心跳自己写的行不刷新基线（refreshBaseline: false），所以「已等待 Ns」是真实的无新输出秒数，
+    /// 会按 10s、20s、30s… 增长；若心跳自己的行也刷新基线，N 会永远停在 10。
+    /// </remarks>
     private async System.Threading.Tasks.Task UpgradeHeartbeatAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
@@ -1891,7 +1896,7 @@ public partial class MainWindow : Window
             if (last.Year <= 1900) continue;
             var idle = (DateTime.Now - last).TotalSeconds;
             if (idle >= 10)
-                AppendUpgradeLog("[dsh-manager] 安装中… 已等待 " + (int)idle + "s（无新输出）");
+                AppendUpgradeLog("[dsh-manager] 安装中… 已等待 " + (int)idle + "s（无新输出）", refreshBaseline: false);
         }
     }
 
@@ -1933,10 +1938,19 @@ public partial class MainWindow : Window
     }
 
     /// <summary>把安装器输出一行行贴到仪表盘的进度卡片，并按关键词粗粒度显示当前阶段。</summary>
-    private void AppendUpgradeLog(string line)
+    private void AppendUpgradeLog(string line) => AppendUpgradeLog(line, true);
+
+    /// <summary>
+    /// 同上，refreshBaseline=false 专给心跳自己的行用：这类行不刷新「上次日志时间」，
+    /// 否则心跳会以为自己刚产生过输出，「已等待 Ns」的数字永远停在 10。
+    /// 注：这里用重载而不是可选参数——带可选参数的方法组无法转换成 Action&lt;string&gt;
+    /// （编译器认为重载与委托不匹配），而 AppendUpgradeLog 要以方法组传给安装/下载回调。
+    /// </summary>
+    private void AppendUpgradeLog(string line, bool refreshBaseline)
     {
         if (string.IsNullOrWhiteSpace(line)) return;
-        Interlocked.Exchange(ref _upgradeLastLogTicks, DateTime.Now.Ticks);
+        if (refreshBaseline)
+            Interlocked.Exchange(ref _upgradeLastLogTicks, DateTime.Now.Ticks);
         void add()
         {
             try
@@ -5054,7 +5068,6 @@ public partial class MainWindow : Window
     }
 
 }
-
 
 
 

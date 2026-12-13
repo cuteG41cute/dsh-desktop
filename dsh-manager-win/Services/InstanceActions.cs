@@ -31,6 +31,14 @@ public static class InstanceActions
         var target = string.IsNullOrWhiteSpace(version) ? "latest" : version;
         var (ok, msg) = await InstanceInstaller.InstallAsync(inst.Dir, target, log, inst.Port,
             localTarball: localTarball);
+        if (!ok && !string.IsNullOrWhiteSpace(localTarball) && File.Exists(localTarball))
+        {
+            // 缓存文件可能被外部破坏（TryGetCached 只查存在性与非零，验不了内容完整性）：
+            // 删掉坏缓存、回退原有的在线安装路径（@deepseek-ai/dsh@<版本>）。只重试一次，不循环。
+            log("本地包安装失败，已删除缓存并回退在线安装：" + msg);
+            try { File.Delete(localTarball); } catch { }
+            (ok, msg) = await InstanceInstaller.InstallAsync(inst.Dir, target, log, inst.Port);
+        }
         return (ok, ok ? "已切到 dsh " + target + "；重启服务后生效" : msg);
     }
 

@@ -136,6 +136,9 @@ public static class InstanceInstaller
             finally
             {
                 hbCts.Cancel();
+                // 等心跳任务真正结束，再让 using 作用域的 hbCts 在方法收尾时释放：
+                // 否则有窄窗口——循环在 Dispose 之后读 IsCancellationRequested 会抛 ObjectDisposedException。
+                try { await heartbeat; } catch { }
             }
             if (proc.ExitCode != 0)
                 return (false, "npm 退出码 " + proc.ExitCode + "：" + LastLines(buffer.ToString(), 3));

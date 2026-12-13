@@ -33,6 +33,16 @@ public static class PackageCache
         Http.DefaultRequestHeaders.UserAgent.ParseAdd("dsh-manager");
     }
 
+    // 版本号白名单：首字符字母数字，其余为字母数字/./+/-（覆盖 semver 与常见预发布/构建标识）。
+    // 版本号会被拼进缓存目录路径，其它东西（路径分隔符、..、通配符等）一律拒绝，
+    // 防止路径穿越或非法路径落盘。
+    private static readonly System.Text.RegularExpressions.Regex VersionPattern =
+        new System.Text.RegularExpressions.Regex("^[0-9A-Za-z][0-9A-Za-z.+-]*$");
+
+    /// <summary>版本号是否合法（白名单校验）；空/空白为非法。"latest" 本身合法，但升级流程不给它走缓存。</summary>
+    public static bool IsValidVersion(string version) =>
+        !string.IsNullOrWhiteSpace(version) && VersionPattern.IsMatch(version.Trim());
+
     /// <summary>缓存根目录。</summary>
     public static string CacheRoot => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -45,15 +55,24 @@ public static class PackageCache
         return Path.Combine(Path.Combine(CacheRoot, v), "dsh-" + v + ".tgz");
     }
 
-    /// <summary>命中判定：文件存在且大小 &gt; 0 才算命中（半截的 .part 不算）。</summary>
+    /// <summary>命中判定：文件存在、大小 &gt; 0 且 gzip 头完好才算命中（半截的 .part 不算）。</summary>
     public static bool TryGetCached(string version, out string path)
     {
         path = "";
         try
         {
-            if (string.IsNullOrWhiteSpace(version)) return false;
+            if (!IsValidVersion(version)) return false;
             var p = TarballPath(version);
-            if (File.Exists(p) && new FileInfo(p).Length > 0) { path = p; return true; }
+            if (!File.Exists(p) || new FileInfo(p).Length <= 0) return false;
+            // 廉价的内容自检：.tgz 一定是 gzip（头两字节 1F 8B）。文件被外部改写/截断到
+            // 头都不在了，就当未命中重新下载，而不是等 npm 安装报错后再自愈。
+            var head = new byte[2];
+            using (var fs = File.OpenRead(p))
+            {
+                if (fs.Read(head, 0, 2) != 2 || head[0] != 0x1F || head[1] != 0x8B) return false;
+            }
+            path = p;
+            return true;
         }
         catch { }
         return false;
@@ -74,6 +93,8 @@ public static class PackageCache
         if (string.IsNullOrWhiteSpace(version))
             return (false, "", "版本号为空，无法缓存");
         var v = version.Trim();
+        if (!IsValidVersion(v))
+            return (false, "", "版本号非法（只允许字母数字与 . + -），拒绝拼缓存路径：" + version);
         try
         {
             if (TryGetCached(v, out var hit))
@@ -108,6 +129,15 @@ public static class PackageCache
                     {
                         throw;
                     }
+                    catch (OperationCanceledException)
+                    {
+                        // 外部 ct 没取消却抛了 OCE：是 Http.Timeout（10 分钟总超时）在
+                        // 连接/响应头阶段触发（下载循环内部的超时已在 DownloadAsync 里转成可读文案）。
+                        // 这里也给出可读原因，别让空消息的 OCE 落进下面的通用 catch。
+                        lastErr = "请求超时或被取消（连接/响应头阶段）";
+                        log("这个源失败：" + lastErr);
+                        try { if (File.Exists(part)) File.Delete(part); } catch { }
+                    }
                     catch (Exception ex)
                     {
                         lastErr = ex.Message;
@@ -137,13 +167,18 @@ public static class PackageCache
         string registry, string version, Action<string> log)
     {
         var urls = new System.Collections.Generic.List<string>();
+        // 元数据 GET 单独包一个短超时（25 秒）：registry 接受连接但不回响应时，
+        // 不能让它挂到 Http.Timeout 的 10 分钟才回退——超时即走下面「按规则拼 URL」的兜底。
+        // 这个超时只管元数据请求，不影响下载本身的 60 秒停滞检测与 10 分钟总超时。
+        using var metaCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         try
         {
             using var resp = await Http.GetAsync(
-                registry + "/" + PackageName + "/" + version, HttpCompletionOption.ResponseHeadersRead);
+                registry + "/" + PackageName + "/" + version, HttpCompletionOption.ResponseHeadersRead, metaCts.Token);
             if (resp.IsSuccessStatusCode)
             {
-                using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
+                using var doc = await JsonDocument.ParseAsync(
+                    await resp.Content.ReadAsStreamAsync(metaCts.Token), cancellationToken: metaCts.Token);
                 if (doc.RootElement.TryGetProperty("dist", out var dist) &&
                     dist.TryGetProperty("tarball", out var tar) &&
                     !string.IsNullOrWhiteSpace(tar.GetString()))
@@ -156,6 +191,10 @@ public static class PackageCache
                 }
             }
             log("取 registry 元数据失败（HTTP " + (int)resp.StatusCode + "），按规则拼下载地址");
+        }
+        catch (OperationCanceledException)
+        {
+            log("取 registry 元数据超时（25 秒），按规则拼下载地址");
         }
         catch (Exception ex)
         {
@@ -208,6 +247,17 @@ public static class PackageCache
                 stall.CancelAfter(TimeSpan.FromSeconds(60));
                 try { onProgress?.Invoke(gotCell[0], Volatile.Read(ref totalCell[0])); } catch { }
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // 三种取消各给各的可读文案，别让空消息的 OCE 直接穿进上层的通用 catch：
+            // 1) 外部 ct（用户取消）→ 原样抛出，上层统一处理；
+            // 2) 停滞令牌触发（60 秒无新字节）→ 明确原因，上层换源重试；
+            // 3) 都不是 → Http.Timeout（10 分钟总超时）触发，同样给出可读原因。
+            if (ct.IsCancellationRequested) throw;
+            if (stall.IsCancellationRequested)
+                throw new Exception("下载停滞（60 秒无新字节）：" + url);
+            throw new Exception("下载超时（10 分钟总超时未完成）：" + url);
         }
         finally
         {
