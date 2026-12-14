@@ -82,6 +82,22 @@ namespace DshManager
                         _ = core.AddScriptToExecuteOnDocumentCreatedAsync(folderScript);
                         Diag("folder-drop injected (" + folderScript.Length + " chars)");
                     }
+                    // DIAG(临时，不入库)：每次导航后探测注入脚本是否真的活在页面里、桥在不在、
+                    // 关键选择器还在不在（0.3.0 DOM 变动会在这里露出来）。
+                    core.NavigationCompleted += async (_, __) =>
+                    {
+                        try
+                        {
+                            var probe = await core.ExecuteScriptAsync(
+                                "JSON.stringify({hp:!!window.__dshHostPaths," +
+                                "bridge:!!(window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage)," +
+                                "frames:window.length," +
+                                "composer:!!document.querySelector('[data-composer-input]')," +
+                                "sessEl:!!document.querySelector('[data-conversation-session]')})");
+                            Diag("folder-drop probe: " + probe);
+                        }
+                        catch (Exception ex) { Diag("folder-drop probe failed: " + ex.Message); }
+                    };
                     // 预览区/交付卡的右键菜单（保存到桌面、复制路径、资源管理器显示）
                     var menuScript = LoadPreviewScript("preview-menu.js");
                     if (!string.IsNullOrEmpty(menuScript))
@@ -195,6 +211,12 @@ namespace DshManager
                 return;
             }
             if (json.Contains("\"dsh-drag-out\"")) { StartFileDrag(json); return; }
+            // DIAG(临时，不入库)：页面侧拖入链路的逐环诊断（dragenter/drop/takeover 等）
+            if (json.Contains("\"dsh-folder-diag\""))
+            {
+                Diag("folder diag: " + (json.Length > 700 ? json.Substring(0, 700) : json));
+                return;
+            }
             if (json.Contains("\"dsh-folder-drag\""))
             {
                 // 页面发现这次拖动里有“文件夹” → 请宿主接管拖放（AllowExternalDrop=false），
@@ -211,11 +233,23 @@ namespace DshManager
                 Diag("folder drop fallback: takeover not effective, page handled it (name-only reference)");
                 return;
             }
+            if (json.Contains("\"dsh-folder-drop\""))
+            {
+                // 新流程：页面在 drop 的 capture 阶段拦下了含目录的拖放（产品收不到），
+                // 用我们 DragOver 时捕获的源路径直接复制到工作区，不需要翻 AllowExternalDrop。
+                HandleFolderDropRequest();
+                return;
+            }
             if (json.Contains("\"dsh-save-file\"") || json.Contains("\"dsh-save-image\"")
                 || json.Contains("\"dsh-copy-image\"") || json.Contains("\"dsh-reveal\""))
             {
                 HandleImageMessage(json);
                 return;
+            }
+            // DIAG(临时，不入库)：任何没被上面分支认领的 dsh-folder* 消息都不许静默
+            if (json.Contains("dsh-folder"))
+            {
+                Diag("folder msg (unrouted): " + (json.Length > 300 ? json.Substring(0, 300) : json));
             }
         }
 
@@ -438,6 +472,17 @@ namespace DshManager
         private bool _extDropProbed;
 
         /// <summary>
+        /// WPF DragOver 里捕获的拖入源路径（连同 UTC 时间戳）。
+        /// 关键事实（实测）：即使 AllowExternalDrop=true，OLE 仍会把 DragOver 路由给本窗口，
+        /// WebView2 只吞 Drop——所以不用翻开关就能在 DragOver 拿到完整源路径。
+        /// 页面的 drop 被 capture 拦截后会发 dsh-folder-drop，我们用这里的路径直接复制。
+        /// 注意：**不能一收到 DragLeave 就清空**——实测 DragOver 后 3ms 就收到 DragLeave
+        /// （pos=(0,0)，OLE 的子窗口边界抖动），一清就必然拿不到；靠 15 秒新鲜度窗口自然过期。
+        /// </summary>
+        private string[] _lastDragPaths;
+        private DateTime _lastDragUtc = DateTime.MinValue;
+
+        /// <summary>
         /// 取 WebView2 的 CoreWebView2Controller。经典 WPF WebView2（HwndHost）不公开它，
         /// 但实现了 IWebView2Private.get_webview2Base → WebView2Base.CoreWebView2Controller，
         /// 这条路（实测可用）让我们能碰 AllowExternalDrop。
@@ -483,8 +528,13 @@ namespace DshManager
             try
             {
                 var controller = FindWebViewController();
+                // DIAG(临时，不入库)：开关前后各一条，带 WebView2 控制器值 / WPF 控件 DP 值 / 计时器状态
+                Diag("SetExternalDrop(off=" + off + "): before ctrl=" + (controller == null ? "NULL" : controller.AllowExternalDrop.ToString())
+                     + " wpfDp=" + WpfDropDp() + " _extDropOff=" + _extDropOff
+                     + " timer=" + (_extDropTimer != null && _extDropTimer.IsEnabled ? "on" : "off"));
                 if (controller == null) return;
                 if (controller.AllowExternalDrop == off) controller.AllowExternalDrop = !off;
+                Diag("SetExternalDrop(off=" + off + "): after ctrl=" + controller.AllowExternalDrop + " wpfDp=" + WpfDropDp());
                 _extDropOff = off;
                 if (off)
                 {
@@ -512,8 +562,59 @@ namespace DshManager
             catch (Exception ex) { Diag("external drop toggle failed: " + ex.Message); }
         }
 
+        /// <summary>DIAG(临时，不入库)：WPF WebView2 控件自己的 AllowExternalDrop 依赖属性值。</summary>
+        private string WpfDropDp()
+        {
+            try { return Web.AllowExternalDrop.ToString(); }
+            catch (Exception ex) { return "err:" + ex.Message; }
+        }
+
+        /// <summary>DIAG(临时，不入库)：WPF 拖放事件里能拿到什么（FileDrop 在不在、格式、前几条路径）。</summary>
+        private static string DropDiagInfo(DragEventArgs e)
+        {
+            try
+            {
+                var sb = new StringBuilder();
+                sb.Append("fileDrop=").Append(e.Data.GetDataPresent(DataFormats.FileDrop));
+                sb.Append(" formats=").Append(string.Join("|", e.Data.GetFormats()));
+                if (e.Data.GetDataPresent(DataFormats.FileDrop))
+                {
+                    var ps = e.Data.GetData(DataFormats.FileDrop) as string[];
+                    if (ps != null) sb.Append(" paths=[").Append(string.Join(" | ", ps.Take(3)))
+                        .Append(ps.Length > 3 ? " …]" : "]");
+                }
+                return sb.ToString();
+            }
+            catch (Exception ex) { return "diag-err:" + ex.Message; }
+        }
+
+        private DateTime _dragOverDiagTs = DateTime.MinValue;
+
         private void OnWebWindowDragOver(object sender, DragEventArgs e)
         {
+            // 捕获源路径（与接管开关状态无关）：拖入悬停期间 DragOver 持续触发，
+            // 时间戳不断刷新 → drop 发生时（毫秒级之后）路径必然新鲜。
+            try
+            {
+                if (e.Data.GetDataPresent(DataFormats.FileDrop))
+                {
+                    var ps = e.Data.GetData(DataFormats.FileDrop) as string[];
+                    if (ps != null && ps.Length > 0)
+                    {
+                        _lastDragPaths = ps;
+                        _lastDragUtc = DateTime.UtcNow;
+                    }
+                }
+            }
+            catch { }
+            // DIAG(临时，不入库)：WPF 窗口收到 OLE DragOver 就打一条（与接管开关状态无关），
+            // 500ms 限频防刷屏。这条出现 = OLE 确实把拖放路由到了管理器窗口。
+            var nowDiag = DateTime.UtcNow;
+            if ((nowDiag - _dragOverDiagTs).TotalMilliseconds >= 500)
+            {
+                _dragOverDiagTs = nowDiag;
+                Diag("WPF DragOver: extDropOff=" + _extDropOff + " effects=" + e.AllowedEffects + " " + DropDiagInfo(e));
+            }
             if (!_extDropOff) return;
             e.Effects = DragDropEffects.Copy;
             e.Handled = true;
@@ -524,8 +625,13 @@ namespace DshManager
 
         private void OnWebWindowDragLeave(object sender, DragEventArgs e)
         {
-            if (!_extDropOff) return;
             var pos = e.GetPosition(this);
+            // DIAG(临时，不入库)
+            Diag("WPF DragLeave: extDropOff=" + _extDropOff + " pos=(" + (int)pos.X + "," + (int)pos.Y
+                 + ") win=" + (int)ActualWidth + "x" + (int)ActualHeight);
+            // 注意：这里**不清空** _lastDragPaths——DragLeave 在 DragOver 后几毫秒就会
+            // 误报一次（pos=0,0），清了路径就拿不到了；新鲜度由 15 秒窗口兜底。
+            if (!_extDropOff) return;
             if (pos.X <= 0 || pos.Y <= 0 || pos.X >= ActualWidth || pos.Y >= ActualHeight)
             {
                 Diag("folder drag left window");
@@ -535,6 +641,8 @@ namespace DshManager
 
         private void OnWebWindowDrop(object sender, DragEventArgs e)
         {
+            // DIAG(临时，不入库)：Drop 到没到 WPF 窗口，先打一条再谈接管
+            Diag("WPF Drop: extDropOff=" + _extDropOff + " effects=" + e.Effects + " " + DropDiagInfo(e));
             if (!_extDropOff) return;
             e.Handled = true;
             SetExternalDrop(false);   // 先恢复，别让下一次普通拖放被我们吃掉
@@ -553,6 +661,42 @@ namespace DshManager
         }
 
         // ---------------------------------------------------------------- 文件夹拖入（原生 OLE 接管 → 递归复制进工作区）
+
+        /// <summary>
+        /// 页面报告「拦下了一个含目录的 drop」（dsh-folder-drop）。源路径不靠页面搬运，
+        /// 用的是 WPF DragOver 里捕获的 _lastDragPaths（AllowExternalDrop=true 时 OLE 也会
+        /// 把 DragOver 路由给本窗口，所以路径拿得到）。
+        /// 新鲜度窗口 15 秒：DragOver 悬停期间持续刷新时间戳，消息在 drop 后毫秒级到达，
+        /// 15 秒绰绰有余。拿不到新鲜路径时**不静默**：让页面 toast 提示再拖一次，
+        /// 同时把 AllowExternalDrop 翻成 false——下一次拖拽 OLE 会把 Drop 直接交给本窗口
+        /// （OnWebWindowDrop → HandleNativeFolderDropAsync，第二道保险）。
+        /// </summary>
+        private void HandleFolderDropRequest()
+        {
+            var paths = _lastDragPaths;
+            var age = (DateTime.UtcNow - _lastDragUtc).TotalSeconds;
+            var dirCount = 0;
+            if (paths != null)
+                foreach (var p in paths)
+                {
+                    try { if (Directory.Exists(p)) dirCount++; } catch { }
+                }
+            Diag("folder drop request: paths=" + (paths == null ? 0 : paths.Length)
+                 + " dirs=" + dirCount + " age=" + age.ToString("0.0") + "s");
+            if (paths == null || paths.Length == 0 || age > 15)
+            {
+                Diag("folder drop request: no fresh drag paths -> page will toast retry, native drop armed");
+                try
+                {
+                    ReplyJson(new { type = "dsh-folder-copy-result", route = "error",
+                        error = "已识别文件夹，但没拿到源路径，请再拖一次" });
+                }
+                catch { }
+                SetExternalDrop(true);   // 翻开关：下一次拖拽走原生 OLE Drop
+                return;
+            }
+            _ = HandleNativeFolderDropAsync(paths);
+        }
 
         /// <summary>中转区（定位不到工作区时的兜底目的地）：%LOCALAPPDATA%\dsh-manager\dropped\。</summary>
         private static string DroppedRoot()

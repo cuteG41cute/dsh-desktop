@@ -1,16 +1,24 @@
-// dsh-manager：文件夹拖入 → 宿主原生接管 OLE drop → 递归复制进当前会话的工作区文件夹。
+// dsh-manager：文件夹拖入 → 页面在 drop 阶段拦截 → 宿主用 DragOver 捕获的源路径递归复制进工作区。
 //
-// 工作原理（原生路径，不经过页面 base64 搬运）：
-//   1. 拖动过程中一出现目录，页面就通知宿主接管（dsh-folder-drag on:1）；
-//   2. 宿主临时把 WebView2 的 AllowExternalDrop 设为 false，OLE 把 drop 路由给管理器窗口；
-//   3. 宿主从 DataFormats.FileDrop 拿到源目录的真实绝对路径，解析 webview 当前会话的
-//      工作区根，把整个目录递归复制进 <工作区根>\<源文件夹原名>（同名冲突自动改名，不覆盖）；
-//   4. 宿主把结果（dsh-folder-copy-start / dsh-folder-copy-result）发回页面，
-//      页面把 @"<目的地>/" 写进输入框，并 toast 完整路径、文件数与失败清单。
+// 工作原理（2026-12-14 实测诊断确认）：
+//   - WebView2 的 webkitGetAsEntry() 在 dragenter 阶段返回 null，drop 阶段才可用；
+//     所以目录判定只能在 drop 做（旧版「dragenter 就请宿主接管 OLE drop」因此永远发不出）。
+//   - 即使 AllowExternalDrop=true，OLE 仍会把 DragOver 路由给管理器窗口（WebView2 只吞 Drop）：
+//     宿主在 WPF DragOver 里就能捕获完整源路径，不必翻开关、不影响 WebView2 收 drop。
+//   流程：
+//   1. 页面在 document capture 阶段拦 drop 事件（产品自己的处理器在 bubble 阶段，收不到）；
+//   2. 仅当拖入里有目录（dirs>0）：preventDefault + stopPropagation
+//      （避免产品把文件夹挂成指向桌面源路径的附件 chip），再 postMessage
+//      dsh-folder-drop 给宿主；
+//   3. 宿主用 DragOver 捕获的源路径（≤15 秒内新鲜）解析当前会话的工作区根，
+//      递归复制进 <工作区根>\<源文件夹原名>（同名冲突自动改名，绝不覆盖）；
+//   4. 宿主回 dsh-folder-copy-start / dsh-folder-copy-result，页面把 @"<目的地>/"
+//      写进输入框，toast 完整路径、文件数与失败清单。
 //
-// 兜底：
-//   - 宿主接管不可用（纯浏览器 / 接管开关没生效）：保留旧桥 __DSH_HOST_PATHS__（目录只给名字），
-//     由产品自己的拖放处理，并通知宿主记录 fallback；
+//   - 纯文件拖入（dirs=0）一律放行，产品自己的文件上传不受影响。
+//   - 兜底：宿主拿不到新鲜源路径时不静默——页面 toast「已识别文件夹，但没拿到源路径，
+//     请再拖一次」，同时宿主把 AllowExternalDrop 翻成 false，下一次拖拽走原生 OLE Drop
+//     （OnWebWindowDrop，第二道保险）。
 //   - 定位不到会话/工作区：宿主复制到中转区 %LOCALAPPDATA%\dsh-manager\dropped\，toast 会说明。
 //
 // 没有文件数/字节数上限：复制发生在宿主本地磁盘，旧方案 50MB/300 文件的静默截断已移除；
@@ -19,28 +27,45 @@
   if (window.__dshHostPaths) return;
   window.__dshHostPaths = true;
 
-  var dirNames = Object.create(null);  // name -> true（本次拖动里出现过的目录）
-  var takeoverSent = false;            // 本次拖动是否已请宿主接管
+  var dirNames = Object.create(null);  // name -> true（本次拖动里出现过的目录名，供旧桥兜底）
+  var diagOnce = false;                // 本次拖动只打一条详细诊断，避免刷屏
+
+  // ───────────── 诊断（本轮保留，验证通过后精简）：链路每一环往 web.log 打一条 ─────────────
+
+  function diag(obj) {
+    try {
+      var br = hostBridge();
+      if (!br) return;
+      obj.type = 'dsh-folder-diag';
+      br.postMessage(JSON.stringify(obj));
+    } catch (e) {}
+  }
+
+  function describeTransfer(dt) {
+    var out = { items: 0, kinds: [], dirs: 0, entryMissing: 0 };
+    try {
+      if (!dt || !dt.items) { out.note = 'no-dataTransfer-or-items'; return out; }
+      out.items = dt.items.length;
+      for (var i = 0; i < dt.items.length; i++) {
+        var it = dt.items[i];
+        if (!it) { out.kinds.push('null-item'); continue; }
+        out.kinds.push(it.kind + (it.type ? ':' + it.type : ''));
+        if (it.kind !== 'file') continue;
+        if (typeof it.webkitGetAsEntry !== 'function') { out.entryMissing++; continue; }
+        var entry = null;
+        try { entry = it.webkitGetAsEntry(); } catch (e2) { out.entryErr = String(e2); }
+        if (!entry) { out.entryMissing++; continue; }
+        if (entry.isDirectory) out.dirs++;
+      }
+    } catch (e) { out.note = String(e); }
+    return out;
+  }
 
   function hostBridge() {
     try {
       if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) return window.chrome.webview;
     } catch (e) {}
     return null;
-  }
-
-  function hasDirectory(dataTransfer) {
-    try {
-      if (!dataTransfer || !dataTransfer.items) return false;
-      for (var i = 0; i < dataTransfer.items.length; i++) {
-        var it = dataTransfer.items[i];
-        if (!it || it.kind !== 'file' || typeof it.webkitGetAsEntry !== 'function') continue;
-        var entry = null;
-        try { entry = it.webkitGetAsEntry(); } catch (e) { entry = null; }
-        if (entry && entry.isDirectory) return true;
-      }
-    } catch (e) {}
-    return false;
   }
 
   function remember(dataTransfer) {
@@ -57,7 +82,8 @@
     } catch (e) {}
   }
 
-  // 旧桥：目录只给名字（宿主没接管时的兜底；兼容纯浏览器场景）
+  // 旧桥：产品靠 __DSH_HOST_PATHS__ 判断「桌面端」。新流程里目录 drop 一定被我们在
+  // capture 阶段拦下（产品根本收不到），pathFor 只给名字仅作历史兼容兜底。
   window.__DSH_HOST_PATHS__ = {
     pathFor: function (file) {
       try {
@@ -66,12 +92,6 @@
       return '';
     },
   };
-
-  function notifyTakeover(on) {
-    var br = hostBridge();
-    if (!br) return;
-    try { br.postMessage(JSON.stringify({ type: 'dsh-folder-drag', on: on ? 1 : 0 })); } catch (e) {}
-  }
 
   // ───────────────────────── 工具函数 ─────────────────────
 
@@ -99,8 +119,8 @@
     return n + ' B';
   }
 
-  // 产品在 dragenter/dragover 上维护一个 dragDepth 计数器；OLE 接管后产品收不到我们的
-  // drop，它的遮罩可能一直挂着。补发一次「拖出窗口」的 dragleave 让它 reset。
+  // 产品在 dragenter/dragover 上维护一个 dragDepth 计数器；接管期间它的遮罩可能一直挂着。
+  // 补发一次「拖出窗口」的 dragleave 让它 reset。
   function resetProductDropOverlay() {
     try {
       var dt = new DataTransfer();
@@ -130,7 +150,7 @@
         (d.targetRoot ? '；' + d.targetRoot : '') + '）', 6000);
       return;
     }
-    // 把复制目的地写进输入框（复制了几个目录就插几个引用）
+    // 把复制目的地写进输入框（复制了几个目录就插几个 @"…/" 引用）
     insertIntoComposer(buildInsertText(dests));
     // toast：完整目标路径 + 实际文件数 + 失败清单
     var shown = dests.slice(0, 2).join('\n');
@@ -151,9 +171,9 @@
     window.chrome.webview.addEventListener('message', function (ev) {
       var d = ev && ev.data;
       if (!d || !d.type) return;
-      if (d.type === 'dsh-folder-takeover-end') { takeoverSent = false; return; }
+      if (String(d.type).indexOf('dsh-folder') === 0) diag({ phase: 'host-msg', type: d.type });
+      if (d.type === 'dsh-folder-takeover-end') return;   // 旧接管协议残留：页面不再请求接管，忽略即可
       if (d.type === 'dsh-folder-copy-start') {
-        takeoverSent = false;
         resetProductDropOverlay();
         toast(d.route === 'workspace' || d.route === 'session-cwd'
           ? '正在复制文件夹到工作区…'
@@ -161,7 +181,6 @@
         return;
       }
       if (d.type === 'dsh-folder-copy-result') {
-        takeoverSent = false;
         resetProductDropOverlay();
         showCopyResult(d);
         return;
@@ -221,37 +240,52 @@
 
   // ───────────────────────── 拖动生命周期 ─────────────────────
 
-  // 捕获阶段：先记下这次拖动里哪些是目录；一出现目录就请宿主接管 OLE drop，
-  // 宿主拿到真实绝对路径后直接递归复制（页面不再读文件内容）。
+  // dragenter：只打诊断，**不判定目录、不请宿主接管**——
+  // webkitGetAsEntry() 在这个阶段永远返回 null（实测 entryMissing=1），
+  // 旧版在这里判定导致接管请求永远发不出去。目录判定必须等到 drop。
   document.addEventListener('dragenter', function (e) {
-    remember(e.dataTransfer);
-    if (!takeoverSent && hostBridge() && hasDirectory(e.dataTransfer)) {
-      takeoverSent = true;
-      notifyTakeover(true);   // 宿主把 AllowExternalDrop 关掉，接手 OLE drop
+    if (!diagOnce) {
+      diagOnce = true;
+      var d = describeTransfer(e.dataTransfer);
+      d.phase = 'dragenter';
+      d.bridge = !!hostBridge();
+      diag(d);
     }
   }, true);
-
-  document.addEventListener('dragover', function (e) { remember(e.dataTransfer); }, true);
 
   document.addEventListener('dragleave', function (e) {
     // 只在「拖出整个窗口」时收手，窗口内元素之间的 leave 不算
     if (e.relatedTarget === null || e.target === document.documentElement) {
-      if (takeoverSent) { takeoverSent = false; notifyTakeover(false); }
+      diag({ phase: 'dragleave-outside' });
       setTimeout(function () { dirNames = Object.create(null); }, 1500);
+      diagOnce = false;
     }
   }, true);
 
+  // drop（capture 阶段；产品自己的处理器挂在 bubble 阶段，stopPropagation 后收不到）：
+  //   - 含目录（dirs>0）：拦截 + 通知宿主用 DragOver 捕获的源路径复制到工作区；
+  //   - 纯文件（dirs=0）：一律放行，产品自己的文件上传不受影响。
   document.addEventListener('drop', function (e) {
-    remember(e.dataTransfer);
-    if (takeoverSent) {
-      // 请过接管、drop 却仍落在页面（开关没来得及生效）：通知宿主恢复并记日志，
-      // 然后放行给产品自己的拖放（目录只给名字的旧桥兜底）。
-      takeoverSent = false;
-      notifyTakeover(false);
-      var br = hostBridge();
-      try { br.postMessage(JSON.stringify({ type: 'dsh-folder-drop-fallback' })); } catch (e2) {}
+    var d = describeTransfer(e.dataTransfer);
+    d.phase = 'drop';
+    diag(d);
+    if (d.dirs > 0) {
+      remember(e.dataTransfer);
+      try { e.preventDefault(); } catch (e1) {}
+      try { e.stopPropagation(); } catch (e1) {}
       resetProductDropOverlay();
+      var br = hostBridge();
+      if (br) {
+        try {
+          br.postMessage(JSON.stringify({ type: 'dsh-folder-drop', dirs: d.dirs, items: d.items }));
+        } catch (e2) { diag({ phase: 'drop-post-failed', err: String(e2) }); }
+      } else {
+        toast('宿主桥不可用，无法复制文件夹');
+      }
     }
     setTimeout(function () { dirNames = Object.create(null); }, 1500);
+    diagOnce = false;
   }, true);
+
+  diag({ phase: 'init', bridge: !!hostBridge(), frames: window.length, href: String(location.href).slice(0, 120) });
 })();
