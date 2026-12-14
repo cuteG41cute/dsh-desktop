@@ -195,8 +195,6 @@ namespace DshManager
                 return;
             }
             if (json.Contains("\"dsh-drag-out\"")) { StartFileDrag(json); return; }
-            if (json.Contains("\"dsh-folder-probe\"")) { HandleFolderProbe(json); return; }
-            if (json.Contains("\"dsh-folder-import\"")) { HandleFolderImport(json); return; }
             if (json.Contains("\"dsh-folder-drag\""))
             {
                 // 页面发现这次拖动里有“文件夹” → 请宿主接管拖放（AllowExternalDrop=false），
@@ -204,6 +202,13 @@ namespace DshManager
                 bool on = json.Contains("\"on\":1");
                 Diag("folder drag " + (on ? "begin -> host takes over" : "end -> webview handles drops again"));
                 SetExternalDrop(on);
+                return;
+            }
+            if (json.Contains("\"dsh-folder-drop-fallback\""))
+            {
+                // 页面请求了接管但 drop 仍落回了页面（开关没来得及生效）：产品按“目录只给名字”的
+                // 旧桥处理了这次拖入。记下日志方便排查（正常路径下宿主应拿到 OLE drop）。
+                Diag("folder drop fallback: takeover not effective, page handled it (name-only reference)");
                 return;
             }
             if (json.Contains("\"dsh-save-file\"") || json.Contains("\"dsh-save-image\"")
@@ -469,7 +474,8 @@ namespace DshManager
         /// <summary>
         /// WebView2 的 AllowExternalDrop 开关：true 时 Chromium 自己吃拖放（页面收到 drop，
         /// 但拿不到绝对路径）；false 时 OLE 会把拖放交给本窗口（WPF 的 DragOver/Drop 事件），
-        /// 我们就能从 DataFormats.FileDrop 拿到真实路径，再写回页面。
+        /// 我们就能从 DataFormats.FileDrop 拿到真实路径，递归复制进当前会话的工作区文件夹，
+        /// 再把目的地写回页面。
         /// 只在「这次拖动里有文件夹」时临时关掉，不影响图片/普通文件的附件上传。
         /// </summary>
         private void SetExternalDrop(bool off)
@@ -495,7 +501,13 @@ namespace DshManager
                     _extDropTimer.Stop();
                     _extDropTimer.Start();
                 }
-                else _extDropTimer?.Stop();
+                else
+                {
+                    _extDropTimer?.Stop();
+                    // 告诉页面「接管已结束」：页面复位自己的 takeover 标志，
+                    // 下一次拖文件夹才能重新请求接管（drop 被 OLE 接走时页面是收不到 drop 事件的）。
+                    ReplyJson(new { type = "dsh-folder-takeover-end" });
+                }
             }
             catch (Exception ex) { Diag("external drop toggle failed: " + ex.Message); }
         }
@@ -505,6 +517,9 @@ namespace DshManager
             if (!_extDropOff) return;
             e.Effects = DragDropEffects.Copy;
             e.Handled = true;
+            // 拖拽还悬在本窗口上时 DragOver 会持续触发 → 把 8 秒兜底计时器不断推后，
+            // 长拖拽（>8 秒）不会中途被撤销接管；拖走/放弃后计时器仍会照常恢复开关。
+            if (_extDropTimer != null && _extDropTimer.IsEnabled) { _extDropTimer.Stop(); _extDropTimer.Start(); }
         }
 
         private void OnWebWindowDragLeave(object sender, DragEventArgs e)
@@ -528,30 +543,18 @@ namespace DshManager
                 if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
                 var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
                 if (paths == null || paths.Length == 0) return;
-                var sb = new StringBuilder("[");
-                var count = 0;
-                foreach (var p in paths)
-                {
-                    if (string.IsNullOrEmpty(p)) continue;
-                    if (count > 0) sb.Append(',');
-                    count++;
-                    var isDir = Directory.Exists(p);
-                    sb.Append("{\"path\":").Append(System.Text.Json.JsonSerializer.Serialize(p))
-                      .Append(",\"dir\":").Append(isDir ? "true" : "false").Append('}');
-                }
-                sb.Append(']');
-                Diag("native folder drop: " + count + " path(s)");
-                _ = Web.CoreWebView2.ExecuteScriptAsync("window.__dshNativeDropPaths && window.__dshNativeDropPaths(" + sb + ")");
+                // 只滤掉空白项；存在性检查留给 ImportDrops（不存在会进失败清单，不静默）
+                var valid = paths.Where(p => !string.IsNullOrWhiteSpace(p)).ToArray();
+                if (valid.Length == 0) return;
+                Diag("native folder drop: " + valid.Length + " path(s)");
+                _ = HandleNativeFolderDropAsync(valid);
             }
             catch (Exception ex) { Diag("native drop failed: " + ex.Message); }
         }
 
-        // ---------------------------------------------------------------- 文件夹导入（方案 A：复制到本地副本）
+        // ---------------------------------------------------------------- 文件夹拖入（原生 OLE 接管 → 递归复制进工作区）
 
-        private readonly Dictionary<string, string> _folderImports = new();
-        private readonly Dictionary<string, int> _folderImportCounts = new();
-        private readonly Dictionary<string, string> _folderSigs = new();
-
+        /// <summary>中转区（定位不到工作区时的兜底目的地）：%LOCALAPPDATA%\dsh-manager\dropped\。</summary>
         private static string DroppedRoot()
         {
             var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -560,145 +563,84 @@ namespace DshManager
             return dir;
         }
 
-        private static string DroppedIndexPath() => Path.Combine(DroppedRoot(), "index.json");
-
-        private static Dictionary<string, string> LoadDropIndex()
-        {
-            try
-            {
-                var p = DroppedIndexPath();
-                if (!File.Exists(p)) return new Dictionary<string, string>(StringComparer.Ordinal);
-                var d = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(p));
-                return d == null ? new Dictionary<string, string>(StringComparer.Ordinal)
-                                 : new Dictionary<string, string>(d, StringComparer.Ordinal);
-            }
-            catch { return new Dictionary<string, string>(StringComparer.Ordinal); }
-        }
-
-        private static void SaveDropIndex(Dictionary<string, string> index)
-        {
-            try
-            {
-                // 只留最近 200 条，防止无限增长
-                if (index.Count > 200)
-                {
-                    foreach (var key in index.Keys.Take(index.Count - 200).ToArray()) index.Remove(key);
-                }
-                File.WriteAllText(DroppedIndexPath(), System.Text.Json.JsonSerializer.Serialize(index));
-            }
-            catch { }
-        }
-
         /// <summary>
-        /// 页面先问「这个文件夹复制过吗」：索引里有同一指纹且目录还在 → 复用旧副本；
-        /// 否则分配一个新目录（名字-时间）并告诉页面。
+        /// OLE drop 落到了本窗口（页面发现拖的是文件夹、请求了接管）：这里拿得到源目录的**真实绝对路径**。
+        /// 目的地 = webview 当前会话的工作区根（会话 cwd → 已登记工作区，resolveByPath 语义的精确匹配）；
+        /// 定位不到会话/工作区就退回中转区，并在 toast 里说明。复制在后台线程执行，
+        /// 结果（完整路径/文件数/失败清单）用消息回给页面——不经过 base64 搬运，
+        /// 没有 50MB/300 文件截断，单文件失败（Word 占用等）全部收集可见。
         /// </summary>
-        private void HandleFolderProbe(string json)
+        private async System.Threading.Tasks.Task HandleNativeFolderDropAsync(string[] paths)
         {
-            string token = "";
             try
             {
-                using var doc = System.Text.Json.JsonDocument.Parse(json);
-                var root = doc.RootElement;
-                token = root.TryGetProperty("token", out var t) ? (t.GetString() ?? "") : "";
-                var rootName = root.TryGetProperty("rootName", out var rn) ? (rn.GetString() ?? "folder") : "folder";
-                var sig = root.TryGetProperty("sig", out var sg) ? (sg.GetString() ?? "") : "";
+                if (Web.CoreWebView2 == null) { Diag("native drop: webview not ready"); return; }
 
-                var index = LoadDropIndex();
-                if (!string.IsNullOrEmpty(sig) && index.TryGetValue(sig, out var existing) && Directory.Exists(existing))
+                // 1) 当前会话 id：产品把它挂在会话区域的 data-conversation-session 属性上
+                string sessionId = "";
+                try
                 {
-                    Diag("folder probe hit: " + existing);
-                    ReplyJson(new { type = "dsh-folder-probe-result", token, hit = true, dirPath = existing });
-                    return;
+                    var raw = await Web.CoreWebView2.ExecuteScriptAsync(
+                        "(function(){var el=document.querySelector('[data-conversation-session]');" +
+                        "return el?(el.getAttribute('data-conversation-session')||''):''})()");
+                    sessionId = System.Text.Json.JsonSerializer.Deserialize<string>(raw) ?? "";
                 }
+                catch (Exception ex) { Diag("session-id probe failed: " + ex.Message); }
 
-                var safe = new string(rootName.Where(c => !Path.GetInvalidFileNameChars().Contains(c)).ToArray()).Trim();
-                if (safe.Length == 0) safe = "folder";
-                var dir = Path.Combine(DroppedRoot(), safe + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
-                Directory.CreateDirectory(dir);
-                _folderImports[token] = dir;
-                _folderImportCounts[token] = 0;
-                if (!string.IsNullOrEmpty(sig)) _folderSigs[token] = sig;
-                Diag("folder probe miss, target=" + dir);
-                ReplyJson(new { type = "dsh-folder-probe-result", token, hit = false, dirPath = dir });
+                // 2) 工作区根：会话 cwd → 已登记工作区（精确匹配，不创建）
+                string targetRoot;
+                string route;   // workspace / session-cwd / no-session / cwd-unresolved
+                Services.SessionCwd cwdInfo = null;
+                if (!string.IsNullOrWhiteSpace(sessionId))
+                    cwdInfo = Services.FolderDropImport.ResolveSessionCwd(_inst.Home, sessionId);
+                if (cwdInfo != null && !string.IsNullOrWhiteSpace(cwdInfo.Cwd) && Directory.Exists(cwdInfo.Cwd))
+                {
+                    targetRoot = cwdInfo.Cwd;
+                    route = cwdInfo.RegisteredWorkspace ? "workspace" : "session-cwd";
+                }
+                else
+                {
+                    targetRoot = DroppedRoot();
+                    route = string.IsNullOrWhiteSpace(sessionId) ? "no-session" : "cwd-unresolved";
+                }
+                Diag("native drop target: session=" + (string.IsNullOrWhiteSpace(sessionId) ? "?" : sessionId)
+                     + " cwd=" + (cwdInfo == null || string.IsNullOrEmpty(cwdInfo.Cwd) ? "?" : cwdInfo.Cwd)
+                     + (cwdInfo != null && cwdInfo.RegisteredWorkspace ? " (registered workspace)" : "")
+                     + " route=" + route + " root=" + targetRoot);
+
+                // 3) 让页面先显示「正在复制」（大文件夹可能要几秒）
+                ReplyJson(new { type = "dsh-folder-copy-start", count = paths.Length, route,
+                    targetRoot = targetRoot.Replace('/', '\\') });
+
+                // 4) 后台线程递归复制（别冻 UI）
+                var result = await System.Threading.Tasks.Task.Run(
+                    () => Services.FolderDropImport.ImportDrops(paths, targetRoot));
+
+                // 5) 结果回页面（async 续体已回到 UI 线程）
+                Diag("native drop done: " + result.CopiedFiles + " file(s), " + result.CopiedBytes + " bytes -> " + targetRoot
+                     + (result.AnyProblem ? " | failures=" + result.Failures.Count + " skipped=" + result.Skipped.Count
+                        + (result.Error != null ? " error=" + result.Error : "") : ""));
+                foreach (var f in result.Failures) Diag("  drop-failure: " + f);
+                foreach (var s in result.Skipped) Diag("  drop-skipped: " + s);
+                ReplyJson(new
+                {
+                    type = "dsh-folder-copy-result",
+                    route,
+                    targetRoot = targetRoot.Replace('/', '\\'),
+                    destinations = result.Destinations.Select(d => d.Replace('/', '\\')).ToArray(),
+                    copied = result.CopiedFiles,
+                    bytes = result.CopiedBytes,
+                    failureCount = result.Failures.Count,
+                    failures = result.Failures.Take(10).ToArray(),
+                    skippedCount = result.Skipped.Count,
+                    skipped = result.Skipped.Take(5).ToArray(),
+                    error = result.Error,
+                });
             }
             catch (Exception ex)
             {
-                Diag("folder probe failed: " + ex.Message);
-                ReplyJson(new { type = "dsh-folder-probe-result", token, hit = false, dirPath = "" });
-            }
-        }
-
-        /// <summary>
-        /// 页面把拖入文件夹的内容（base64）分批送过来，这里写到 probe 分配的目录下；
-        /// 最后一批时把副本的绝对路径回给页面，并把指纹记进索引（下次直接复用）。
-        /// </summary>
-        private void HandleFolderImport(string json)
-        {
-            string token = "";
-            try
-            {
-                using var doc = System.Text.Json.JsonDocument.Parse(json);
-                var root = doc.RootElement;
-                if (root.TryGetProperty("token", out var t)) token = t.GetString() ?? "";
-                var last = root.TryGetProperty("last", out var l) && l.GetBoolean();
-                var truncated = root.TryGetProperty("truncated", out var tr) && tr.GetBoolean();
-
-                if (!_folderImports.TryGetValue(token, out var target))
-                {
-                    // probe 丢了/过期了：退回到自己分配一个目录
-                    target = Path.Combine(DroppedRoot(), "folder-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"));
-                    Directory.CreateDirectory(target);
-                    _folderImports[token] = target;
-                    _folderImportCounts[token] = 0;
-                }
-
-                if (root.TryGetProperty("files", out var files) && files.ValueKind == System.Text.Json.JsonValueKind.Array)
-                {
-                    foreach (var f in files.EnumerateArray())
-                    {
-                        var rel = f.TryGetProperty("rel", out var re) ? re.GetString() : null;
-                        var b64 = f.TryGetProperty("b64", out var b) ? b.GetString() : null;
-                        if (string.IsNullOrEmpty(rel) || string.IsNullOrEmpty(b64)) continue;
-                        var parts = rel.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
-                        if (parts.Length == 0 || parts.Any(p => p == ".." || p == ".")) continue;
-                        var full = Path.GetFullPath(Path.Combine(new[] { target }.Concat(parts).ToArray()));
-                        if (!full.StartsWith(target + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
-                        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-                        File.WriteAllBytes(full, Convert.FromBase64String(b64));
-                        _folderImportCounts[token] = _folderImportCounts.GetValueOrDefault(token) + 1;
-                    }
-                }
-
-                if (last)
-                {
-                    var count = _folderImportCounts.GetValueOrDefault(token);
-                    var sig = _folderSigs.GetValueOrDefault(token);
-                    _folderImports.Remove(token);
-                    _folderImportCounts.Remove(token);
-                    _folderSigs.Remove(token);
-                    if (!string.IsNullOrEmpty(sig))
-                    {
-                        var index = LoadDropIndex();
-                        index[sig] = target;
-                        SaveDropIndex(index);
-                    }
-                    Diag("folder import done: " + count + " file(s) -> " + target);
-                    ReplyJson(new
-                    {
-                        type = "dsh-folder-import-done",
-                        token,
-                        rootPath = target.Replace('/', '\\'),
-                        count,
-                        truncated,
-                    });
-                }
-            }
-            catch (Exception ex)
-            {
-                if (!string.IsNullOrEmpty(token)) { _folderImports.Remove(token); _folderImportCounts.Remove(token); _folderSigs.Remove(token); }
-                Diag("folder import failed: " + ex.Message);
-                ReplyJson(new { type = "dsh-folder-import-failed", token, error = ex.Message });
+                Diag("native drop failed: " + ex.Message);
+                try { ReplyJson(new { type = "dsh-folder-copy-result", route = "error", error = ex.Message }); } catch { }
             }
         }
 

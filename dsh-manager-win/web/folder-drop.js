@@ -1,24 +1,26 @@
-// dsh-manager：文件夹拖入 → 复制到本地副本 → 插入副本绝对路径。
+// dsh-manager：文件夹拖入 → 宿主原生接管 OLE drop → 递归复制进当前会话的工作区文件夹。
 //
-// 背景：浏览器/WebView2 的 DataTransfer 永远不暴露被拖文件的绝对路径，
-// 产品前端（dsh-client-ui-conversation）只认 __DSH_HOST_PATHS__ 给的“名字”。
-// 方案：页面把文件夹内容递归读出来（≤300 个文件 / ≤50MB）分批发给管理器，
-// 管理器写到 %LOCALAPPDATA%\dsh-manager\dropped\<名字>-<时间>\，
-// 再把副本的绝对路径回给页面，页面写进输入框：@"C:\…\dropped\名字-时间/"
+// 工作原理（原生路径，不经过页面 base64 搬运）：
+//   1. 拖动过程中一出现目录，页面就通知宿主接管（dsh-folder-drag on:1）；
+//   2. 宿主临时把 WebView2 的 AllowExternalDrop 设为 false，OLE 把 drop 路由给管理器窗口；
+//   3. 宿主从 DataFormats.FileDrop 拿到源目录的真实绝对路径，解析 webview 当前会话的
+//      工作区根，把整个目录递归复制进 <工作区根>\<源文件夹原名>（同名冲突自动改名，不覆盖）；
+//   4. 宿主把结果（dsh-folder-copy-start / dsh-folder-copy-result）发回页面，
+//      页面把 @"<目的地>/" 写进输入框，并 toast 完整路径、文件数与失败清单。
 //
-// 去重：复制前先发“指纹”（名字 + 文件清单 + 大小）给管理器；管理器索引里已有
-// 同一个指纹且目录还在，就直接复用旧副本，不再重复复制。
+// 兜底：
+//   - 宿主接管不可用（纯浏览器 / 接管开关没生效）：保留旧桥 __DSH_HOST_PATHS__（目录只给名字），
+//     由产品自己的拖放处理，并通知宿主记录 fallback；
+//   - 定位不到会话/工作区：宿主复制到中转区 %LOCALAPPDATA%\dsh-manager\dropped\，toast 会说明。
+//
+// 没有文件数/字节数上限：复制发生在宿主本地磁盘，旧方案 50MB/300 文件的静默截断已移除；
+// 单文件失败（Word 占用等）由宿主收集，toast 与 web.log 里都列得出。
 (function () {
   if (window.__dshHostPaths) return;
   window.__dshHostPaths = true;
 
-  var MAX_FILES = 300;                 // 单次导入上限：文件数
-  var MAX_BYTES = 50 * 1024 * 1024;    // 单次导入上限：总字节
-  var BATCH_BYTES = 4 * 1024 * 1024;   // 每批发给宿主的 base64 体积上限
-
   var dirNames = Object.create(null);  // name -> true（本次拖动里出现过的目录）
-  var waiters = Object.create(null);   // token -> {resolve}：等宿主回 probe 结果
-  var seq = 0;
+  var takeoverSent = false;            // 本次拖动是否已请宿主接管
 
   function hostBridge() {
     try {
@@ -55,7 +57,7 @@
     } catch (e) {}
   }
 
-  // 旧桥：目录只给名字（没有宿主时的兜底）
+  // 旧桥：目录只给名字（宿主没接管时的兜底；兼容纯浏览器场景）
   window.__DSH_HOST_PATHS__ = {
     pathFor: function (file) {
       try {
@@ -65,32 +67,13 @@
     },
   };
 
-  // ───────────────────── 工具函数 ─────────────────────
-
-  function readEntries(reader) {
-    return new Promise(function (resolve, reject) {
-      reader.readEntries(function (entries) { resolve(entries || []); }, reject);
-    });
+  function notifyTakeover(on) {
+    var br = hostBridge();
+    if (!br) return;
+    try { br.postMessage(JSON.stringify({ type: 'dsh-folder-drag', on: on ? 1 : 0 })); } catch (e) {}
   }
 
-  function entryFile(entry) {
-    return new Promise(function (resolve, reject) {
-      entry.file(resolve, reject);
-    });
-  }
-
-  function readAsBase64(file) {
-    return new Promise(function (resolve, reject) {
-      var fr = new FileReader();
-      fr.onload = function () {
-        var s = String(fr.result || '');
-        var comma = s.indexOf(',');
-        resolve(comma >= 0 ? s.slice(comma + 1) : '');
-      };
-      fr.onerror = function () { reject(fr.error || new Error('read failed')); };
-      fr.readAsDataURL(file);
-    });
-  }
+  // ───────────────────────── 工具函数 ─────────────────────
 
   function toast(txt, ms) {
     try {
@@ -98,7 +81,8 @@
       el.textContent = txt;
       el.style.cssText = 'position:fixed;left:50%;bottom:64px;transform:translateX(-50%);z-index:99999;' +
         'max-width:70vw;background:rgba(30,30,30,.92);color:#fff;font-size:12px;line-height:1.5;padding:8px 14px;' +
-        'border-radius:10px;pointer-events:none;opacity:0;transition:opacity .18s ease;word-break:break-all;';
+        'border-radius:10px;pointer-events:none;opacity:0;transition:opacity .18s ease;word-break:break-all;' +
+        'white-space:pre-wrap;';
       document.body.appendChild(el);
       requestAnimationFrame(function () { el.style.opacity = '1'; });
       setTimeout(function () {
@@ -108,8 +92,15 @@
     } catch (e) {}
   }
 
-  // 产品在 dragenter/dragover 上维护一个 dragDepth 计数器；我们拦掉 drop 后它的
-  // 遮罩会一直挂着。补发一次「拖出窗口」的 dragleave 让它 reset。
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(0) + ' KB';
+    return n + ' B';
+  }
+
+  // 产品在 dragenter/dragover 上维护一个 dragDepth 计数器；OLE 接管后产品收不到我们的
+  // drop，它的遮罩可能一直挂着。补发一次「拖出窗口」的 dragleave 让它 reset。
   function resetProductDropOverlay() {
     try {
       var dt = new DataTransfer();
@@ -121,168 +112,80 @@
     } catch (e) {}
   }
 
-  // 递归把拖入的文件夹读成 {rel, file}
-  async function collectFiles(entries) {
-    var out = [];
-    var total = 0;
-    async function walk(entry, prefix) {
-      if (out.length >= MAX_FILES || total > MAX_BYTES) return;
-      if (entry.isFile) {
-        try {
-          var f = await entryFile(entry);
-          out.push({ rel: prefix + entry.name, file: f });
-          total += f.size;
-        } catch (e) {}
-        return;
-      }
-      if (entry.isDirectory) {
-        var reader = entry.createReader();
-        for (;;) {
-          var batch = await readEntries(reader);
-          if (!batch.length) break;
-          for (var i = 0; i < batch.length; i++) await walk(batch[i], prefix + entry.name + '/');
-        }
-      }
-    }
-    for (var i = 0; i < entries.length; i++) await walk(entries[i], '');
-    return out;
+  // ───────────────────────── 宿主消息 ─────────────────────
+
+  function routeLabel(route) {
+    if (route === 'workspace') return '工作区';
+    if (route === 'session-cwd') return '会话目录（未登记为工作区）';
+    if (route === 'no-session') return '未打开会话，无法定位工作区，已复制到中转区';
+    if (route === 'cwd-unresolved') return '无法解析会话工作目录，已复制到中转区';
+    return '复制未完成';
   }
 
-  // 指纹：FNV-1a over "rel:size\n"（排序后），再拼上文件名和总数。
-  function fingerPrint(rootName, files) {
-    var lines = files.map(function (f) { return f.rel + ':' + f.file.size; }).sort();
-    var h = 0x811c9dc5;
-    for (var i = 0; i < lines.length; i++) {
-      var s = lines[i];
-      for (var j = 0; j < s.length; j++) {
-        h ^= s.charCodeAt(j);
-        h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
-      }
-    }
-    return rootName + '|' + files.length + '|' + h.toString(16);
-  }
-
-  // 等宿主对 probe 的答复
-  function probeHost(token, payload) {
-    return new Promise(function (resolve, reject) {
-      waiters[token] = { resolve: resolve };
-      var timer = setTimeout(function () {
-        delete waiters[token];
-        resolve(null);
-      }, 5000);
-      try {
-        var br = hostBridge();
-        br.postMessage(JSON.stringify(payload));
-      } catch (e) {
-        clearTimeout(timer);
-        delete waiters[token];
-        resolve(null);
-      }
-      waiters[token].timer = function () {
-        clearTimeout(timer);
-        delete waiters[token];
-      };
-    });
-  }
-
-  // ───────────────────── 导入主流程 ─────────────────────
-
-  async function importFolders(entries) {
-    var br = hostBridge();
-    if (!br) { toast('当前环境不支持文件夹复制（请在管理器窗口里拖入）'); return; }
-
-    var files = await collectFiles(entries);
-    if (!files.length) { toast('文件夹里没有可读取的文件'); return; }
-
-    var token = 'fold' + Date.now() + '-' + (seq++);
-    var rootName = entries[0] && entries[0].name ? entries[0].name : 'folder';
-    var truncated = files.length >= MAX_FILES;
-
-    var probe = await probeHost(token, {
-      type: 'dsh-folder-probe',
-      token: token,
-      rootName: rootName,
-      sig: fingerPrint(rootName, files),
-      count: files.length,
-      totalBytes: files.reduce(function (sum, f) { return sum + f.file.size; }, 0),
-    });
-
-    var dirPath = probe && probe.dirPath ? String(probe.dirPath) : '';
-    if (probe && probe.hit && dirPath) {
-      // 同一文件夹之前导入过：直接复用旧副本
-      insertIntoComposer(mentionText(dirPath));
-      toast('这个文件夹之前已经复制过，直接复用旧副本（未重复复制）');
+  function showCopyResult(d) {
+    if (d.error) { toast('文件夹复制失败：' + d.error, 6000); return; }
+    var dests = Array.isArray(d.destinations) ? d.destinations : [];
+    if (!dests.length) {
+      toast('没有文件被复制（' + routeLabel(d.route) +
+        (d.targetRoot ? '；' + d.targetRoot : '') + '）', 6000);
       return;
     }
-    if (!dirPath) { toast('宿主没有分配副本目录'); return; }
-
-    toast('正在复制文件夹到本地副本…');
-    var batch = [];
-    var batchBytes = 0;
-    for (var i = 0; i < files.length; i++) {
-      var b64 = await readAsBase64(files[i].file);
-      batch.push({ rel: files[i].rel, b64: b64 });
-      batchBytes += b64.length;
-      var isLast = i === files.length - 1;
-      if (batchBytes >= BATCH_BYTES || isLast) {
-        try {
-          br.postMessage(JSON.stringify({
-            type: 'dsh-folder-import',
-            token: token,
-            dirPath: dirPath,
-            last: isLast,
-            truncated: truncated,
-            files: batch,
-          }));
-        } catch (e) {
-          toast('发送到宿主失败：' + (e && e.message ? e.message : e));
-          return;
-        }
-        batch = [];
-        batchBytes = 0;
-      }
+    // 把复制目的地写进输入框（复制了几个目录就插几个引用）
+    insertIntoComposer(buildInsertText(dests));
+    // toast：完整目标路径 + 实际文件数 + 失败清单
+    var shown = dests.slice(0, 2).join('\n');
+    if (dests.length > 2) shown += '\n… 共 ' + dests.length + ' 个目录';
+    var txt = '已复制 ' + (d.copied || 0) + ' 个文件（' + fmtBytes(d.bytes) + '）→ ' +
+      routeLabel(d.route) + '\n' + shown;
+    if (d.failureCount > 0) {
+      txt += '\n' + d.failureCount + ' 个文件复制失败：';
+      var list = Array.isArray(d.failures) ? d.failures : [];
+      for (var i = 0; i < list.length; i++) txt += '\n  - ' + list[i];
+      if (d.failureCount > list.length) txt += '\n  … 完整清单见管理器 web.log';
     }
+    if (d.skippedCount > 0) txt += '\n另有 ' + d.skippedCount + ' 项被跳过（详见 web.log）';
+    toast(txt, d.failureCount > 0 || d.skippedCount > 0 ? 9000 : 4500);
   }
 
-  // 宿主回包
   try {
     window.chrome.webview.addEventListener('message', function (ev) {
       var d = ev && ev.data;
       if (!d || !d.type) return;
-      if (d.type === 'dsh-folder-probe-result') {
-        var w = waiters[d.token];
-        if (w) {
-          var resolve = w.resolve;
-          if (w.timer) w.timer();
-          resolve({ hit: !!d.hit, dirPath: String(d.dirPath || '') });
-        }
+      if (d.type === 'dsh-folder-takeover-end') { takeoverSent = false; return; }
+      if (d.type === 'dsh-folder-copy-start') {
+        takeoverSent = false;
+        resetProductDropOverlay();
+        toast(d.route === 'workspace' || d.route === 'session-cwd'
+          ? '正在复制文件夹到工作区…'
+          : '正在复制文件夹（定位不到工作区，将放入中转区）…', 5000);
         return;
       }
-      if (d.type === 'dsh-folder-import-done') {
-        var p = String(d.rootPath || '');
-        if (!p) { toast('宿主没有返回副本路径'); return; }
-        insertIntoComposer(mentionText(p));
-        toast('已复制 ' + (d.count || 0) + ' 个文件到 ' + p + (d.truncated ? '（超出上限，已截断）' : ''));
+      if (d.type === 'dsh-folder-copy-result') {
+        takeoverSent = false;
+        resetProductDropOverlay();
+        showCopyResult(d);
         return;
-      }
-      if (d.type === 'dsh-folder-import-failed') {
-        toast('文件夹复制失败：' + (d.error || '未知错误'));
       }
     });
   } catch (e) {}
 
-  // 把文本写进 Lexical 输入框（focus + 合成点击 + execCommand）
-  // mention 文本：引号必须闭合（`@"C:\…\名字/"`），否则引用渲染会把后面手打的文字
-  // 当成路径的一部分（`@"[^"\n]+"` 匹配不到闭合引号时会退化成 `@\S+`，把整句吞进去）。
-  // 末尾再留一个空格，用户接着打字也不会粘进引用里。
-  function mentionText(p) {
+  // 把文本写进 Lexical 输入框（focus + 合成点击 + execCommand）。
+  // mention 文本：引号必须闭合（`@"C:\…\目录/"`），否则引用渲染会把后面手打的文字
+  // 当成路径的一部分。末尾留一个空格，用户接着打字也不会粘进引用里。
+  function mention(p) {
+    return '@"' + String(p).replace(/"/g, '') + '/" ';
+  }
+
+  function buildInsertText(dests) {
     var lead = '';
     try {
       var input = document.querySelector('[data-composer-input]');
       var cur = input ? (input.textContent || '') : '';
       if (cur && !/\s$/.test(cur)) lead = ' ';
     } catch (e) {}
-    return lead + '@"' + p + '/" ';
+    var out = lead;
+    for (var i = 0; i < dests.length; i++) out += mention(dests[i]);
+    return out;
   }
 
   function insertIntoComposer(txt) {
@@ -306,7 +209,7 @@
     try { document.execCommand('insertText', false, txt); } catch (e) {}
     setTimeout(function () {
       var ok = false;
-      try { ok = (document.querySelector('[data-composer-input]').textContent || '').indexOf(txt) >= 0; } catch (e) {}
+      try { ok = (document.querySelector('[data-composer-input]').textContent || '').indexOf(txt.trim()) >= 0; } catch (e) {}
       if (!ok) copyFallback(txt);
     }, 260);
   }
@@ -316,41 +219,39 @@
     toast('已复制路径，在输入框里 Ctrl+V 粘贴');
   }
 
-  // ───────────────────── 拖动生命周期 ─────────────────────
-  document.addEventListener('dragenter', function (e) { remember(e.dataTransfer); }, true);
+  // ───────────────────────── 拖动生命周期 ─────────────────────
+
+  // 捕获阶段：先记下这次拖动里哪些是目录；一出现目录就请宿主接管 OLE drop，
+  // 宿主拿到真实绝对路径后直接递归复制（页面不再读文件内容）。
+  document.addEventListener('dragenter', function (e) {
+    remember(e.dataTransfer);
+    if (!takeoverSent && hostBridge() && hasDirectory(e.dataTransfer)) {
+      takeoverSent = true;
+      notifyTakeover(true);   // 宿主把 AllowExternalDrop 关掉，接手 OLE drop
+    }
+  }, true);
+
   document.addEventListener('dragover', function (e) { remember(e.dataTransfer); }, true);
+
   document.addEventListener('dragleave', function (e) {
+    // 只在「拖出整个窗口」时收手，窗口内元素之间的 leave 不算
     if (e.relatedTarget === null || e.target === document.documentElement) {
+      if (takeoverSent) { takeoverSent = false; notifyTakeover(false); }
       setTimeout(function () { dirNames = Object.create(null); }, 1500);
     }
   }, true);
 
   document.addEventListener('drop', function (e) {
-    var dt = e.dataTransfer;
-    if (!dt) return;
-    if (!hasDirectory(dt)) { remember(dt); return; }   // 普通文件：完全交给产品
-    // 有文件夹：我们接管（复制 + 写绝对路径），别让产品再插一个只有名字的 @
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
-
-    var entries = [];
-    try {
-      for (var i = 0; i < dt.items.length; i++) {
-        var it = dt.items[i];
-        if (!it || it.kind !== 'file' || typeof it.webkitGetAsEntry !== 'function') continue;
-        var en = it.webkitGetAsEntry();
-        if (en && en.isDirectory) entries.push(en);
-      }
-    } catch (err) {}
-    if (!entries.length) return;
-
-    // 产品的拖放遮罩靠它自己的 drop/dragleave 复位 —— 我们拦了 drop，得帮忙复位
-    resetProductDropOverlay();
-    setTimeout(function () {
-      importFolders(entries).catch(function (err) {
-        toast('文件夹读取失败：' + (err && err.message ? err.message : err));
-      });
-    }, 50);
+    remember(e.dataTransfer);
+    if (takeoverSent) {
+      // 请过接管、drop 却仍落在页面（开关没来得及生效）：通知宿主恢复并记日志，
+      // 然后放行给产品自己的拖放（目录只给名字的旧桥兜底）。
+      takeoverSent = false;
+      notifyTakeover(false);
+      var br = hostBridge();
+      try { br.postMessage(JSON.stringify({ type: 'dsh-folder-drop-fallback' })); } catch (e2) {}
+      resetProductDropOverlay();
+    }
+    setTimeout(function () { dirNames = Object.create(null); }, 1500);
   }, true);
 })();
