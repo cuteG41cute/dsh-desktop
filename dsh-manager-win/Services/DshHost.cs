@@ -96,7 +96,9 @@ public static class DshHost
             sb.AppendLine("chcp 65001>nul");
             if (inst.Entry.EndsWith(".ts", StringComparison.OrdinalIgnoreCase))
                 sb.Append("cd /d ").Append('"').Append(Path.Combine(inst.Dir ?? "", "app")).Append('"').AppendLine();
-            sb.Append('"').Append(inst.NodeExe).Append('"').Append(' ');
+            // link: 安装的插件是 Junction，Node 默认会把真路径解析回源码目录；必须保留软链，
+            // 否则从源码目录往上找不到 @deepseek-ai/*。两个 flag 都放在 node.exe 与入口脚本之间。
+            sb.Append('"').Append(inst.NodeExe).Append('"').Append(" --preserve-symlinks --preserve-symlinks-main ");
             var isSource = inst.Entry.EndsWith(".ts", StringComparison.OrdinalIgnoreCase);
             if (isSource) sb.Append("--import tsx/esm ");
             sb.Append('"').Append(inst.Entry).Append('"');
